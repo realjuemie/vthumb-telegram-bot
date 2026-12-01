@@ -221,6 +221,8 @@ _stars: StarsGate | None = None
 _star_ledger: StarsLedger | None = None
 _announce_wait: set[int] = set()
 _bonus_wait: set[int] = set()
+_watermark_wait: dict[int, dict] = {}
+_watermarks: "WatermarkStore | None" = None
 _announce_drafts: dict[str, dict] = {}
 BONUS_MAX = 100_000
 GUEST_CLOSED_TEXT = t(LANG_ZH, "guest.closed")
@@ -905,20 +907,58 @@ def command_user_id(text: str) -> int | None:
     return user_id if user_id > 0 else None
 
 
+def watermark_admin_note(lang: str | None, is_admin: bool) -> str | None:
+    if not is_admin or _watermarks is None:
+        return None
+    missing_zh = "（未设置）"
+    missing_en = "(not set)"
+    return t(lang, "wm.admin", zh=_watermarks.zh or missing_zh, en=_watermarks.en or missing_en)
+
+
+def settings_panel(preferences, user_id, preset, delivery, theme, lang, *, admin_forward, stars_enabled, is_admin):
+    on = not preferences.watermark_hidden(user_id)
+    text = setting_text(
+        preset, delivery, theme, lang,
+        watermark_on=on,
+        watermark_note=watermark_admin_note(lang, is_admin),
+    )
+    rows = setting_buttons(
+        preset, delivery, theme,
+        admin_forward=admin_forward,
+        stars_enabled=stars_enabled,
+        lang=lang,
+        watermark_on=on,
+        admin_watermark=is_admin,
+    )
+    return text, rows
+
+
 def delivery_label(delivery: str, lang: str | None = None) -> str:
     return delivery_label_for(delivery, lang)
 
 
-def setting_text(preset: ThumbnailPreset, delivery: str, theme: str, lang: str | None = None) -> str:
+def setting_text(
+    preset: ThumbnailPreset,
+    delivery: str,
+    theme: str,
+    lang: str | None = None,
+    *,
+    watermark_on: bool = True,
+    watermark_note: str | None = None,
+) -> str:
     code = normalize_lang(lang)
-    return (
+    state = t(code, "wm.on") if watermark_on else t(code, "wm.off")
+    text = (
         t(code, "setting.title") + "\n"
         + t(code, "setting.layout", preset=preset_label(preset.count, preset.cols, preset.rows, code)) + "\n"
         + t(code, "setting.delivery", delivery=delivery_label(delivery, code)) + "\n"
         + t(code, "setting.theme", theme=theme_label(theme, code)) + "\n"
-        + t(code, "setting.lang", language=LANG_LABELS[code]) + "\n\n"
-        + t(code, "setting.hint")
+        + t(code, "setting.lang", language=LANG_LABELS[code]) + "\n"
+        + t(code, "setting.watermark", state=state)
     )
+    if watermark_note:
+        text += "\n" + watermark_note
+    return text + "\n\n" + t(code, "setting.hint")
 
 
 def setting_buttons(
@@ -928,6 +968,8 @@ def setting_buttons(
     admin_forward: bool | None = None,
     stars_enabled: bool | None = None,
     lang: str | None = None,
+    watermark_on: bool = True,
+    admin_watermark: bool = False,
 ) -> list[list[Button]]:
     code = normalize_lang(lang)
     buttons = []
@@ -965,6 +1007,7 @@ def setting_buttons(
         delivery_buttons,
         *theme_rows,
         lang_buttons,
+        [Button.inline(t(code, "wm.button_on" if watermark_on else "wm.button_off"), data=b"wm:toggle")],
     ]
     if admin_forward is not None:
         label = t(code, "fwdgate.on") if admin_forward else t(code, "fwdgate.off")
@@ -972,6 +1015,8 @@ def setting_buttons(
     if stars_enabled is not None:
         label = t(code, "stargate.on") if stars_enabled else t(code, "stargate.off")
         rows.append([Button.inline(label, data=b"stargate:toggle")])
+    if admin_watermark:
+        rows.append([Button.inline(t(code, "wm.edit"), data=b"wmtext:edit")])
     return rows
 
 
@@ -984,7 +1029,9 @@ def _button_style(data: bytes, text: str) -> str | None:
         return "success"
     if raw.startswith("lang:"):
         return "success" if text.startswith("✓") else "primary"
-    if raw.startswith(("fwdgate:", "stargate:")):
+    if raw.startswith("wmtext:"):
+        return "primary"
+    if raw.startswith(("fwdgate:", "stargate:", "wm:")):
         if text.endswith("开") or text.lower().endswith("on"):
             return "success"
         return "danger"
@@ -1282,7 +1329,11 @@ async def handle_command(
             preset = preferences.get(user_id)
             delivery = preferences.get_delivery(user_id)
             theme = preferences.get_theme(user_id)
-            text = setting_text(preset, delivery, theme, lang)
+            text = setting_text(
+                preset, delivery, theme, lang,
+                watermark_on=not preferences.watermark_hidden(user_id),
+                watermark_note=watermark_admin_note(lang, is_admin),
+            )
             buttons = setting_buttons(
                 preset,
                 delivery,
@@ -1290,6 +1341,8 @@ async def handle_command(
                 admin_forward=forward.enabled if is_admin and forward is not None else None,
                 stars_enabled=_stars.enabled if is_admin and _stars is not None else None,
                 lang=lang,
+                watermark_on=not preferences.watermark_hidden(user_id),
+                admin_watermark=is_admin,
             )
     elif command in {"add", "del", "users"}:
         if not is_admin:
@@ -1781,6 +1834,62 @@ class ForwardGate:
             self.enabled = enabled
             self._save()
             return changed
+
+
+class WatermarkStore:
+    """Admin-set sheet mark in two languages. Missing file means no text."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.zh = ""
+        self.en = ""
+        self.lock = asyncio.Lock()
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return
+        self.zh = str(payload.get("zh") or "").strip()
+        self.en = str(payload.get("en") or "").strip()
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps({"zh": self.zh, "en": self.en}, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(self.path)
+
+    def text_for(self, lang: str | None) -> str:
+        if normalize_lang(lang) == LANG_EN:
+            return self.en or self.zh
+        return self.zh or self.en
+
+    async def set_pair(self, zh: str, en: str) -> None:
+        async with self.lock:
+            self.zh = zh.strip()
+            self.en = en.strip()
+            self._save()
+
+
+WM_MAX = 32
+
+
+def clean_watermark_text(raw: str | None) -> str | None:
+    text = " ".join((raw or "").split())
+    if not text or len(text) > WM_MAX:
+        return None
+    return text
+
+
+def sheet_watermark(access: AccessControl | None, preferences: UserPreferences, user_id: int | None, lang: str | None, theme: str) -> str:
+    if theme == "pure_image" or user_id is None or _watermarks is None:
+        return ""
+    if preferences.watermark_hidden(user_id) and access is not None and access.has_grant(user_id):
+        return ""
+    return _watermarks.text_for(lang)
 
 
 class GuestGate:
@@ -3328,6 +3437,7 @@ async def process_message(
                 theme=THEME_BY_NAME[theme],
                 progress_callback=progress.report,
                 lang=sheet_lang,
+                watermark=sheet_watermark(access, preferences, pref_id, sheet_lang, theme),
             )
             send_path = output
             caption_name = f"{source.filename}.png"
@@ -3548,6 +3658,8 @@ async def poll() -> None:
     )
     queue = JobQueue(settings.max_concurrent_jobs)
     forward = ForwardGate(Path(settings.access_file).with_name("forward.json"))
+    global _watermarks
+    _watermarks = WatermarkStore(Path(settings.access_file).with_name("watermark.json"))
     guest_gate = GuestGate(Path(settings.access_file).with_name("guest.json"))
     global _stars, _star_ledger
     _stars = StarsGate(Path(settings.access_file).with_name("stars_gate.json"))
@@ -3637,6 +3749,7 @@ async def poll() -> None:
         action = private_menu_action(event.message)
         if action:
             _bonus_wait.discard(event.sender_id)
+            _watermark_wait.pop(event.sender_id, None)
             if not action.startswith("/announce"):
                 _announce_wait.discard(event.sender_id)
             if await handle_command(
@@ -3685,6 +3798,40 @@ async def poll() -> None:
                 await mt_client.send_message(
                     event.chat_id,
                     t(lang, "bonus.done", count=count, amount=amount),
+                    reply_to=event.message.id,
+                    buttons=main_menu(True, lang),
+                )
+                return
+        if event.is_private and event.sender_id in _watermark_wait and _watermarks is not None:
+            if getattr(event.message, "media", None) or extract_video(event.message):
+                _watermark_wait.pop(event.sender_id, None)
+            else:
+                lang = preferences.get_lang(event.sender_id)
+                entered = clean_watermark_text(event.raw_text)
+                state = _watermark_wait.get(event.sender_id) or {}
+                if entered is None:
+                    await mt_client.send_message(
+                        event.chat_id,
+                        t(lang, "wm.bad"),
+                        reply_to=event.message.id,
+                        buttons=main_menu(True, lang),
+                    )
+                    return
+                if state.get("step") == "en":
+                    zh = str(state.get("zh") or "")
+                    await _watermarks.set_pair(zh, entered)
+                    _watermark_wait.pop(event.sender_id, None)
+                    await mt_client.send_message(
+                        event.chat_id,
+                        t(lang, "wm.done", zh=zh, en=entered),
+                        reply_to=event.message.id,
+                        buttons=main_menu(True, lang),
+                    )
+                    return
+                _watermark_wait[event.sender_id] = {"step": "en", "zh": entered}
+                await mt_client.send_message(
+                    event.chat_id,
+                    t(lang, "wm.ask_en"),
                     reply_to=event.message.id,
                     buttons=main_menu(True, lang),
                 )
@@ -3894,7 +4041,7 @@ async def poll() -> None:
             buttons=main_menu(is_admin, chosen),
         )
 
-    @mt_client.on(events.CallbackQuery(pattern=b"^(setting|delivery|theme|fwdgate|lang|stargate):"))
+    @mt_client.on(events.CallbackQuery(pattern=b"^(setting|delivery|theme|fwdgate|lang|stargate|wm|wmtext):"))
     async def on_setting(event: events.CallbackQuery.Event) -> None:
         user_id = event.sender_id
         lang = preferences.get_lang(user_id)
@@ -3910,6 +4057,34 @@ async def poll() -> None:
         theme = preferences.get_theme(user_id)
         admin_forward = forward.enabled if access.is_admin(user_id) and forward is not None else None
         keyboard_lang = None
+        if event.data.startswith(b"wmtext:"):
+            if not access.is_admin(user_id) or _watermarks is None:
+                await event.answer(t(lang, "setting.no_right"), alert=True)
+                return
+            _watermark_wait[user_id] = {"step": "zh"}
+            await event.answer(t(lang, "wm.ask_zh"))
+            await mt_client.send_message(event.chat_id, t(lang, "wm.ask_zh"), buttons=main_menu(True, lang))
+            return
+        if event.data.startswith(b"wm:"):
+            if preferences.watermark_hidden(user_id):
+                await preferences.set_watermark_hidden(user_id, False)
+                await event.answer(t(lang, "wm.saved_on"))
+            elif not access.has_grant(user_id):
+                await event.answer(t(lang, "wm.denied"), alert=True)
+                return
+            else:
+                await preferences.set_watermark_hidden(user_id, True)
+                await event.answer(t(lang, "wm.saved_off"))
+            text, rows = settings_panel(
+                preferences, user_id, preset, delivery, theme, lang,
+                admin_forward=admin_forward,
+                stars_enabled=_stars.enabled if access.is_admin(user_id) and _stars is not None else None,
+                is_admin=access.is_admin(user_id),
+            )
+            if not await show_colored_settings(event.chat_id, text, rows, message_id=event.message_id):
+                await event.edit(text, buttons=rows)
+                await paint_inline_styles(event.chat_id, event.message_id, rows)
+            return
         if event.data.startswith(b"fwdgate:"):
             if not access.is_admin(user_id) or forward is None:
                 await event.answer(t(lang, "setting.no_right"), alert=True)
@@ -3917,8 +4092,12 @@ async def poll() -> None:
             await forward.set_enabled(not forward.enabled)
             admin_forward = forward.enabled
             await event.answer(t(lang, "fwdgate.opened") if forward.enabled else t(lang, "fwdgate.closed"))
-            rows = setting_buttons(preset, delivery, theme, admin_forward=admin_forward, stars_enabled=_stars.enabled if access.is_admin(user_id) and _stars is not None else None, lang=lang)
-            text = setting_text(preset, delivery, theme, lang)
+            text, rows = settings_panel(
+                preferences, user_id, preset, delivery, theme, lang,
+                admin_forward=admin_forward,
+                stars_enabled=_stars.enabled if access.is_admin(user_id) and _stars is not None else None,
+                is_admin=True,
+            )
             if not await show_colored_settings(event.chat_id, text, rows, message_id=event.message_id):
                 await event.edit(text, buttons=rows)
                 await paint_inline_styles(event.chat_id, event.message_id, rows)
@@ -3929,15 +4108,12 @@ async def poll() -> None:
                 return
             await _stars.set_enabled(not _stars.enabled)
             await event.answer(t(lang, "stargate.opened") if _stars.enabled else t(lang, "stargate.closed"))
-            rows = setting_buttons(
-                preset,
-                delivery,
-                theme,
+            text, rows = settings_panel(
+                preferences, user_id, preset, delivery, theme, lang,
                 admin_forward=admin_forward,
                 stars_enabled=_stars.enabled,
-                lang=lang,
+                is_admin=True,
             )
-            text = setting_text(preset, delivery, theme, lang)
             if not await show_colored_settings(event.chat_id, text, rows, message_id=event.message_id):
                 await event.edit(text, buttons=rows)
                 await paint_inline_styles(event.chat_id, event.message_id, rows)
@@ -3973,8 +4149,12 @@ async def poll() -> None:
             delivery = await preferences.set_delivery(user_id, selected_delivery)
         await event.answer(t(lang, "setting.saved") if changed else t(lang, "setting.same"))
         if changed:
-            rows = setting_buttons(preset, delivery, theme, admin_forward=admin_forward, stars_enabled=_stars.enabled if access.is_admin(user_id) and _stars is not None else None, lang=lang)
-            text = setting_text(preset, delivery, theme, lang)
+            text, rows = settings_panel(
+                preferences, user_id, preset, delivery, theme, lang,
+                admin_forward=admin_forward,
+                stars_enabled=_stars.enabled if access.is_admin(user_id) and _stars is not None else None,
+                is_admin=access.is_admin(user_id),
+            )
             if not await show_colored_settings(event.chat_id, text, rows, message_id=event.message_id):
                 await event.edit(text, buttons=rows)
                 await paint_inline_styles(event.chat_id, event.message_id, rows)

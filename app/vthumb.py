@@ -483,6 +483,7 @@ def create_contact_sheet(
     theme: Theme = THEME_POTPLAYER,
     progress_callback: Callable[[str, int, int], None] | None = None,
     lang: str = DEFAULT_LANG,
+    watermark: str = "",
 ) -> Path:
     if progress_callback:
         progress_callback("metadata", 0, 1)
@@ -546,12 +547,50 @@ def create_contact_sheet(
 
         if progress_callback:
             progress_callback("compose", 0, 1)
-        compose_contact_sheet(source, output_file, frames, times, meta, width, cols, theme, lang=lang)
+        compose_contact_sheet(
+            source, output_file, frames, times, meta, width, cols, theme, lang=lang, watermark=watermark,
+        )
         if progress_callback:
             progress_callback("compose", 1, 1)
         return output_file
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def watermark_slot(theme: Theme) -> str:
+    """Where a watermark may sit. Pure image has no info band, so no mark."""
+    if not theme.draw_header:
+        return "none"
+    if theme.footer_mode == "minimal":
+        return "footer_left"
+    if theme.header_mode == "rich":
+        return "header_right"
+    return "none"
+
+
+def _text_size(draw: ImageDraw.ImageDraw, text: str, font) -> tuple[int, int, int]:
+    box = draw.textbbox((0, 0), text, font=font)
+    return int(box[2] - box[0]), int(box[3] - box[1]), int(box[1])
+
+
+def _fit_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> str:
+    text = " ".join(text.split())
+    if not text or max_width < 8:
+        return ""
+    if _text_size(draw, text, font)[0] <= max_width:
+        return text
+    ellipsis = "…"
+    best = ""
+    lo, hi = 0, len(text)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = text[:mid].rstrip() + ellipsis
+        if _text_size(draw, candidate, font)[0] <= max_width:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 def compose_contact_sheet(
@@ -564,6 +603,7 @@ def compose_contact_sheet(
     cols: int,
     theme: Theme = THEME_POTPLAYER,
     lang: str = DEFAULT_LANG,
+    watermark: str = "",
 ) -> None:
     margin = 10
     gap = 8
@@ -588,6 +628,15 @@ def compose_contact_sheet(
 
     header_font = load_font(header_font_size, bold=True) if theme.draw_header else None
     stamp_font = load_font(stamp_font_size, bold=True)
+    watermark = " ".join((watermark or "").split())
+    slot = watermark_slot(theme) if watermark else "none"
+    wm_font = None
+    if slot == "header_right":
+        wm_font = load_font(max(14, round(header_font_size * 0.72)), bold=True)
+        probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+        reserved = _text_size(probe, watermark, wm_font)[0] + 36
+        usable = max(80, sheet_width - 12 - reserved)
+        max_header_chars = max(12, math.floor(usable / (header_font_size * 1.1)))
 
     # Compute header block height based on theme layout:
     #   - draw_header=False -> 0 (no top block, frames sit flush)
@@ -702,6 +751,19 @@ def compose_contact_sheet(
                 stroke_width,
                 stroke_fill=tuple2str(theme.stroke_fill),
             )
+        if slot == "header_right" and wm_font is not None:
+            mark = _fit_text(draw, watermark, wm_font, max(8, sheet_width // 3))
+            if mark:
+                tw, _th, top = _text_size(draw, mark, wm_font)
+                draw_outlined_text(
+                    draw,
+                    (sheet_width - 16 - tw, 8 - top),
+                    mark,
+                    wm_font,
+                    tuple2str(theme.text_fill),
+                    stroke_width,
+                    stroke_fill=tuple2str(theme.stroke_fill),
+                )
 
     # Offset for the grid: top band + top_padding.
     frame_grid_y = header_height + top_padding
@@ -738,6 +800,18 @@ def compose_contact_sheet(
             0 if theme.text_stroke is None else theme.text_stroke,
             stroke_fill=tuple2str(theme.stroke_fill),
         )
+        if slot == "footer_left":
+            mark = _fit_text(draw, watermark, meta_font, max(8, int(tx) - 16 - 24))
+            if mark:
+                draw_outlined_text(
+                    draw,
+                    (16, ty),
+                    mark,
+                    meta_font,
+                    tuple2str(theme.text_fill),
+                    0 if theme.text_stroke is None else theme.text_stroke,
+                    stroke_fill=tuple2str(theme.stroke_fill),
+                )
 
     for index, frame in enumerate(frames):
 

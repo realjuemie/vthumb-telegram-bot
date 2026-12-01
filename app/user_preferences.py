@@ -59,18 +59,19 @@ DEFAULT_THEME = THEME_POTPLAYER
 class UserPreferences:
     def __init__(self, path: Path) -> None:
         self.path = path
-        self.values, self.delivery_modes, self.theme_modes, self.languages = self._load()
+        self.values, self.delivery_modes, self.theme_modes, self.languages, self.watermark_off = self._load()
         self.lock = asyncio.Lock()
 
-    def _load(self) -> tuple[dict[int, ThumbnailPreset], dict[int, str], dict[int, str], dict[int, str]]:
+    def _load(self) -> tuple[dict[int, ThumbnailPreset], dict[int, str], dict[int, str], dict[int, str], set[int]]:
         if not self.path.exists():
-            return {}, {}, {}, {}
+            return {}, {}, {}, {}, set()
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
             values: dict[int, ThumbnailPreset] = {}
             delivery_modes: dict[int, str] = {}
             theme_modes: dict[int, str] = {}
             languages: dict[int, str] = {}
+            watermark_off: set[int] = set()
             for user_id, item in payload.get("preferences", {}).items():
                 uid = int(user_id)
                 preset = PRESETS_BY_KEY.get((int(item["count"]), int(item["cols"])))
@@ -87,7 +88,9 @@ class UserPreferences:
                     code = raw_lang.strip().lower().replace("_", "-")
                     if code in LANGS or code.startswith("en") or code.startswith("zh"):
                         languages[uid] = normalize_lang(code)
-            return values, delivery_modes, theme_modes, languages
+                if item.get("watermark_off") is True:
+                    watermark_off.add(uid)
+            return values, delivery_modes, theme_modes, languages, watermark_off
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             raise RuntimeError(f"Cannot read user preferences: {self.path}") from exc
 
@@ -117,10 +120,10 @@ class UserPreferences:
             return False
         if user_id in self.languages:
             return True
-        return user_id in self.values or user_id in self.delivery_modes or user_id in self.theme_modes
+        return user_id in self.values or user_id in self.delivery_modes or user_id in self.theme_modes or user_id in self.watermark_off
 
     def known_user_ids(self) -> set[int]:
-        return set(self.values) | set(self.delivery_modes) | set(self.theme_modes) | set(self.languages)
+        return set(self.values) | set(self.delivery_modes) | set(self.theme_modes) | set(self.languages) | set(self.watermark_off)
 
     async def set(self, user_id: int, count: int, cols: int) -> ThumbnailPreset:
         preset = PRESETS_BY_KEY.get((count, cols))
@@ -156,6 +159,18 @@ class UserPreferences:
             self._save()
         return chosen
 
+    def watermark_hidden(self, user_id: int | None) -> bool:
+        return user_id is not None and user_id in self.watermark_off
+
+    async def set_watermark_hidden(self, user_id: int, hidden: bool) -> bool:
+        async with self.lock:
+            if hidden:
+                self.watermark_off.add(user_id)
+            else:
+                self.watermark_off.discard(user_id)
+            self._save()
+        return hidden
+
     async def adopt_existing(self, user_ids) -> int:
         """Mark people who already used the bot as Chinese, so they are not prompted."""
         added = 0
@@ -175,7 +190,7 @@ class UserPreferences:
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        user_ids = sorted(set(self.values) | set(self.delivery_modes) | set(self.theme_modes) | set(self.languages))
+        user_ids = sorted(set(self.values) | set(self.delivery_modes) | set(self.theme_modes) | set(self.languages) | set(self.watermark_off))
         payload = {"preferences": {}}
         for user_id in user_ids:
             preset = self.get(user_id)
@@ -185,6 +200,7 @@ class UserPreferences:
                 "delivery": self.get_delivery(user_id),
                 "theme": self.get_theme(user_id),
                 "lang": self.get_lang(user_id),
+                "watermark_off": user_id in self.watermark_off,
             }
         # Atomically write via a tempfile *owned by the current user*.
         # `self.path.with_suffix('.tmp')` would not work when the bind-
