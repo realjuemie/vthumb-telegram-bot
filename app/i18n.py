@@ -312,6 +312,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "zh": "免费保底、签到、赞助和系统赠送只统计游客。",
         "en": "Credit buckets apply to guests only.",
     },
+    "info.grant_until": {"zh": "授权到期：{date}", "en": "Access until: {date}"},
     "info.reuse_note": {
         "zh": "使用以前的生成结果不计入次数。",
         "en": "Reusing an old sheet does not use a credit.",
@@ -323,9 +324,24 @@ _STRINGS: dict[str, dict[str, str]] = {
     "sponsor.off": {"zh": "赞助支付没开。", "en": "Sponsorship payments are off."},
     "sponsor.unlimited": {"zh": "你的次数不限，不用买。", "en": "Your uses are unlimited. No need to buy credits."},
     "sponsor.private": {"zh": "请到私聊里购买。", "en": "Open a private chat to buy credits."},
-    "sponsor.pick": {"zh": "选一档。次数加在你自己身上，不过期，也不能转给别人。", "en": "Pick a pack. Credits stay on your account, do not expire, and cannot be transferred."},
+    "sponsor.pick": {
+        "zh": "✨ 选一档赞助\n\n📦 次数档\n加在你自己身上\n不过期，不能转给别人\n\n⭐ 授权档\n180 天内无限使用\n可以关闭水印\n\n如无法购买星星\n请联系管理员 @killsirbot",
+        "en": "✨ Pick a pack\n\n📦 Credits\nStay on your account\nThey do not expire\nThey cannot be transferred\n\n⭐ Access\nUnlimited use for 180 days\nYou can turn the watermark off\n\nIf you can't buy Stars\nContact the admin @killsirbot",
+    },
+    "sponsor.explain_credits": {
+        "zh": "📦 {stars} 星 · {credits} 次\n\n这一档买的是赞助次数。\n\n· 加在你自己身上\n· 不过期\n· 不能转给别人\n\n使用顺序\n先扣每日免费\n再扣签到\n再扣系统赠送\n最后才扣赞助次数\n\n签到不受影响\n用完了还可以继续签到，把次数囤起来。",
+        "en": "📦 {stars} Stars · {credits} credits\n\nThis pack buys sponsorship credits.\n\n· They stay on your account\n· They do not expire\n· They cannot be transferred\n\nSpend order\nFree allowance first\nThen check-in\nThen gifts\nSponsorship credits last\n\nCheck-in still works\nYou can keep saving credits after these run out.",
+    },
+    "sponsor.explain_grant": {
+        "zh": "⭐ {stars} 星 · 授权 {days} 天\n\n这一档是升级为授权用户。\n\n· 有效期内无限使用\n· 可以关闭水印\n· 仍然可以签到，把次数囤起来\n\n到期之后\n回到游客。",
+        "en": "⭐ {stars} Stars · {days} days of access\n\nThis pack makes you an authorized user.\n\n· Unlimited use while it lasts\n· You can turn the watermark off\n· You can still check in and save credits\n\nAfter it ends\nYou return to guest.",
+    },
+    "sponsor.invoice_credits": {"zh": "{stars} 星，{credits} 次赞助次数", "en": "{stars} Stars, {credits} sponsorship credits"},
+    "sponsor.invoice_grant": {"zh": "{stars} 星，授权 {days} 天", "en": "{stars} Stars, {days} days of access"},
     "sponsor.pack": {"zh": "{stars} 星 · {credits} 次", "en": "{stars} Stars · {credits} credits"},
+    "sponsor.grant_pack": {"zh": "{stars} 星 · 授权 {days} 天", "en": "{stars} Stars · {days} days access"},
     "sponsor.paid": {"zh": "已到账 {credits} 次。赞助次数：{balance}", "en": "Added {credits} credits. Sponsorship balance: {balance}"},
+    "sponsor.grant_paid": {"zh": "已升级为授权用户，到 {date}。这期间次数不限。", "en": "You are an authorized user until {date}. Uses are unlimited until then."},
     "sponsor.refund": {"zh": "退还这次未使用的", "en": "Refund unused"},
     "sponsor.refunded": {"zh": "已退回 {stars} 星，并扣回这次的 {credits} 次。", "en": "Refunded {stars} Stars and removed those {credits} credits."},
     "sponsor.used": {"zh": "这次购买已经用过，不能退。星星只能整笔退。", "en": "This pack was already used, so it cannot be refunded. Stars refunds are all or nothing."},

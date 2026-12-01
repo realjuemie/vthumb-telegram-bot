@@ -27,6 +27,8 @@ class StarsTests(unittest.TestCase):
     def test_precheck_rejects_when_off_or_amount_mismatches(self) -> None:
         self.assertEqual(precheck_error(b"s1", "XTR", 15, enabled=False), "Payments are turned off.")
         self.assertIsNone(precheck_error(b"s1", "XTR", 15, enabled=True))
+        self.assertIsNone(precheck_error(b"s4", "XTR", 500, enabled=True))
+        self.assertIsNotNone(precheck_error(b"s4", "XTR", 15, enabled=True))
         self.assertIsNotNone(precheck_error(b"s1", "XTR", 1, enabled=True))
 
     def test_gift_is_spent_before_sponsor(self) -> None:

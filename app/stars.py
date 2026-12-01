@@ -12,6 +12,7 @@ PACKS: dict[str, dict[str, int]] = {
     "s1": {"stars": 15, "credits": 10},
     "s2": {"stars": 60, "credits": 50},
     "s3": {"stars": 150, "credits": 150},
+    "s4": {"stars": 500, "credits": 0, "days": 180},
 }
 
 

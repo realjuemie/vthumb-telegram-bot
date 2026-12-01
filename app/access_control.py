@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from pathlib import Path
 
 
@@ -10,16 +11,28 @@ class AccessControl:
         self.path = path
         self.admin_ids = admin_ids
         self.open_access = open_access
-        self.user_ids = self._load()
+        self.user_ids, self.timed = self._load()
         self.lock = asyncio.Lock()
 
-    def _load(self) -> set[int]:
+    def _load(self) -> tuple[set[int], dict[int, int]]:
         if not self.path.exists():
-            return set()
+            return set(), {}
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
             users = payload.get("users", [])
-            return {int(user_id) for user_id in users if int(user_id) > 0}
+            user_ids = {int(user_id) for user_id in users if int(user_id) > 0}
+            timed: dict[int, int] = {}
+            raw_timed = payload.get("timed")
+            if isinstance(raw_timed, dict):
+                for key, value in raw_timed.items():
+                    try:
+                        uid = int(key)
+                        expires = int(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if uid > 0 and expires > 0:
+                        timed[uid] = expires
+            return user_ids, timed
         except (OSError, ValueError, TypeError, AttributeError) as exc:
             raise RuntimeError(f"Cannot read access list: {self.path}") from exc
 
@@ -33,11 +46,19 @@ class AccessControl:
             return True
         return self.is_admin(user_id) or user_id in self.user_ids
 
+    def timed_expires(self, user_id: int | None) -> int | None:
+        if user_id is None:
+            return None
+        expires = int(self.timed.get(user_id) or 0)
+        if expires > int(time.time()):
+            return expires
+        return None
+
     def has_grant(self, user_id: int | None) -> bool:
-        """Explicit admin or allow-list membership. Open access does not count."""
+        """Admin, permanent allow list, or an unexpired Stars grant. Open access does not count."""
         if user_id is None:
             return False
-        return self.is_admin(user_id) or user_id in self.user_ids
+        return self.is_admin(user_id) or user_id in self.user_ids or self.timed_expires(user_id) is not None
 
     def users(self) -> list[int]:
         return sorted(self.user_ids)
@@ -52,17 +73,34 @@ class AccessControl:
 
     async def remove(self, user_id: int) -> bool:
         async with self.lock:
-            if user_id not in self.user_ids:
+            changed = user_id in self.user_ids or user_id in self.timed
+            if user_id not in self.user_ids and user_id not in self.timed:
                 return False
-            self.user_ids.remove(user_id)
-            self._save()
+            self.user_ids.discard(user_id)
+            self.timed.pop(user_id, None)
+            if changed:
+                self._save()
             return True
+
+    async def grant_days(self, user_id: int, days: int) -> int:
+        """Extend a Stars authorization. Returns the new expiry unix time."""
+        async with self.lock:
+            now = int(time.time())
+            base = max(now, int(self.timed.get(user_id) or 0))
+            expires = base + int(days) * 86400
+            self.timed[user_id] = expires
+            self._save()
+            return expires
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(self.path.suffix + ".tmp")
         temporary.write_text(
-            json.dumps({"users": sorted(self.user_ids)}, ensure_ascii=False, indent=2) + "\n",
+            json.dumps(
+                {"users": sorted(self.user_ids), "timed": {str(uid): exp for uid, exp in sorted(self.timed.items())}},
+                ensure_ascii=False,
+                indent=2,
+            ) + "\n",
             encoding="utf-8",
         )
         temporary.replace(self.path)

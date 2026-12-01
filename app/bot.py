@@ -9,6 +9,7 @@ import subprocess
 import socket
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -235,12 +236,19 @@ def stars_open() -> bool:
     return _stars is not None and _stars.enabled
 
 
+def pack_label(pack_id: str, lang: str | None) -> str:
+    pack = PACKS[pack_id]
+    if int(pack.get("days") or 0) > 0:
+        return t(lang, "sponsor.grant_pack", stars=pack["stars"], days=pack["days"])
+    return t(lang, "sponsor.pack", stars=pack["stars"], credits=pack["credits"])
+
+
 def sponsor_pack_buttons(lang: str | None):
     rows = []
-    for pack_id, pack in PACKS.items():
+    for pack_id in PACKS:
         rows.append([
             Button.inline(
-                t(lang, "sponsor.pack", stars=pack["stars"], credits=pack["credits"]),
+                pack_label(pack_id, lang),
                 data=f"star:{pack_id}".encode("ascii"),
             )
         ])
@@ -269,11 +277,10 @@ async def _offer_sponsor(client, access, guest_gate, message, lang, user_id) -> 
     await client.send_message(message.chat_id, t(lang, "sponsor.pick"), reply_to=message.id, buttons=sponsor_pack_buttons(lang))
 
 
-async def _credit_star_payment(client, message, task_log: TaskLog) -> None:
+async def _credit_star_payment(client, message, task_log: TaskLog, access: AccessControl | None = None) -> None:
     action = getattr(message, "action", None)
     if not isinstance(action, types.MessageActionPaymentSentMe) or _star_ledger is None:
         return
-    found = None
     payload = getattr(action, "payload", b"")
     from .stars import pack_from_payload
     found = pack_from_payload(payload)
@@ -290,11 +297,17 @@ async def _credit_star_payment(client, message, task_log: TaskLog) -> None:
         return
     if not _star_ledger.grant(str(charge_id), int(user_id), pack_id, pack["stars"], pack["credits"]):
         return
-    balance = task_log.add_sponsor(int(user_id), pack["credits"])
     lang = user_lang(int(user_id))
+    days = int(pack.get("days") or 0)
+    if days > 0 and access is not None:
+        expires = await access.grant_days(int(user_id), days)
+        when = datetime.fromtimestamp(expires, timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+        await client.send_message(int(user_id), t(lang, "sponsor.grant_paid", date=when))
+        return
+    balance = task_log.add_sponsor(int(user_id), pack["credits"])
     token = _star_ledger.token_for(str(charge_id))
     buttons = None
-    if token:
+    if token and int(pack.get("credits") or 0) > 0:
         buttons = [[Button.inline(t(lang, "sponsor.refund"), data=f"sref:{token}".encode("ascii"))]]
     await client.send_message(
         int(user_id),
@@ -1273,6 +1286,11 @@ async def handle_command(
             checkin=task_log.checkin_credits(user_id) if task_log is not None and user_id is not None else 0,
             gift=task_log.gift_credits(user_id) if task_log is not None and user_id is not None else 0,
             sponsor=task_log.sponsor_credits(user_id) if task_log is not None and user_id is not None else 0,
+            grant_until=(
+                datetime.fromtimestamp(access.timed_expires(user_id), timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+                if user_id is not None and access.timed_expires(user_id) and user_id not in access.user_ids and not is_admin
+                else None
+            ),
             checked_in=task_log.checked_in_on(user_id) if task_log is not None and user_id is not None else False,
             guest_open=not guests_closed(access, guest_gate, user_id),
             lang=lang,
@@ -1983,6 +2001,7 @@ def account_info_text(
     guest_open: bool = True,
     lang: str | None = None,
     stored: int = 0,
+    grant_until: str | None = None,
 ) -> str:
     del stored
     name = ""
@@ -2027,6 +2046,8 @@ def account_info_text(
     if is_admin or granted:
         lines.append(t(lang, "info.unlimited"))
         lines.append(t(lang, "info.unlimited_note"))
+        if grant_until:
+            lines.append(t(lang, "info.grant_until", date=grant_until))
     else:
         remaining = max(int(limit) - int(used), 0)
         status = t(lang, "info.checked") if checked_in else t(lang, "info.not_checked")
@@ -3741,7 +3762,7 @@ async def poll() -> None:
     @mt_client.on(events.NewMessage(incoming=True))
     async def on_message(event: events.NewMessage.Event) -> None:
         if isinstance(getattr(event.message, "action", None), types.MessageActionPaymentSentMe):
-            await _credit_star_payment(mt_client, event.message, task_log)
+            await _credit_star_payment(mt_client, event.message, task_log, access)
             return
         sender = private_sender_id(bool(event.is_private), event.sender_id)
         if sender and _audience is not None:
@@ -4190,9 +4211,16 @@ async def poll() -> None:
             return
         await event.answer()
         pack = PACKS[pack_id]
-        title = t(lang, "sponsor.pack", stars=pack["stars"], credits=pack["credits"])
+        title = pack_label(pack_id, lang)
+        if int(pack.get("days") or 0) > 0:
+            explanation = t(lang, "sponsor.explain_grant", stars=pack["stars"], days=pack["days"])
+            description = t(lang, "sponsor.invoice_grant", stars=pack["stars"], days=pack["days"])
+        else:
+            explanation = t(lang, "sponsor.explain_credits", stars=pack["stars"], credits=pack["credits"])
+            description = t(lang, "sponsor.invoice_credits", stars=pack["stars"], credits=pack["credits"])
+        await mt_client.send_message(event.chat_id, explanation)
         try:
-            await send_pack_invoice(mt_client, event.sender_id, pack_id, title, t(lang, "sponsor.pick"))
+            await send_pack_invoice(mt_client, event.sender_id, pack_id, title, description)
         except Exception as exc:
             logging.warning("star invoice failed (%s)", type(exc).__name__)
             await mt_client.send_message(event.chat_id, t(lang, "sponsor.refund_fail"))
@@ -4243,7 +4271,7 @@ async def poll() -> None:
     @mt_client.on(events.NewMessage)
     async def on_star_paid(event: events.NewMessage.Event) -> None:
         if isinstance(getattr(event.message, "action", None), types.MessageActionPaymentSentMe):
-            await _credit_star_payment(mt_client, event.message, task_log)
+            await _credit_star_payment(mt_client, event.message, task_log, access)
 
     claim_task: asyncio.Task[None] | None = None
     try:

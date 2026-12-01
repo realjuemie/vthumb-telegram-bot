@@ -54,6 +54,16 @@ class AccessControlTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await reloaded.remove(-1001))
             self.assertFalse(reloaded.is_authorized(-1001))
 
+    async def test_star_grant_expires(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            access = AccessControl(Path(directory) / "access.json", frozenset({1}))
+            expires = await access.grant_days(9, 180)
+            self.assertTrue(access.has_grant(9))
+            self.assertNotIn(9, access.users())
+            access.timed[9] = 1
+            self.assertFalse(access.has_grant(9))
+            self.assertGreater(expires, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
