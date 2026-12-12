@@ -280,6 +280,20 @@ class TaskLog:
         self._save()
         return bucket
 
+    def add_gifts(self, amounts: dict[int, int]) -> int:
+        """Add different system-gift amounts. Skips non-positive amounts."""
+        count = 0
+        for user_id, amount in amounts.items():
+            if int(amount) < 1:
+                continue
+            entry = self._get(int(user_id))
+            entry["gift_credits"] = entry["gift_credits"] + int(amount)
+            self.quota[str(int(user_id))] = entry
+            count += 1
+        if count:
+            self._save()
+        return count
+
     def add_stored_many(self, user_ids, amount: int) -> int:
         """Add system-gift credits. Does not touch today's free allowance or check-in."""
         if amount < 1:

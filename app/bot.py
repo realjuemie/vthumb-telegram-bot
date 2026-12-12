@@ -3,6 +3,8 @@ import contextlib
 import html
 import json
 import logging
+import os
+import random
 import secrets
 import shutil
 import subprocess
@@ -221,7 +223,7 @@ _preferences: UserPreferences | None = None
 _stars: StarsGate | None = None
 _star_ledger: StarsLedger | None = None
 _announce_wait: set[int] = set()
-_bonus_wait: set[int] = set()
+_bonus_wait: dict[int, str] = {}
 _watermark_wait: dict[int, dict] = {}
 _watermarks: "WatermarkStore | None" = None
 _announce_drafts: dict[str, dict] = {}
@@ -909,6 +911,40 @@ async def _publish_announce(
     return AnnounceResult(sent, failed)
 
 
+async def _notify_random_gifts(
+    client: TelegramClient,
+    preferences: UserPreferences,
+    amounts: dict[int, int],
+) -> tuple[AnnounceResult, int]:
+    """DM each credited person their own amount. Credits are already stored."""
+    recipients = [uid for uid, amount in amounts.items() if int(amount) > 0]
+    wait = _flood.remaining(FLOOD_MEDIA) if _flood is not None else 0
+    if wait > 0:
+        return AnnounceResult(0, 0, len(recipients), wait), 0
+    sent = 0
+    failed = 0
+    silent = 0
+    for index, user_id in enumerate(recipients):
+        text = t(preferences.get_lang(user_id), "bonus.random_notice", amount=amounts[user_id])
+        try:
+            await client.send_message(user_id, text, link_preview=False)
+            sent += 1
+        except FloodWaitError as exc:
+            wait = _flood.note_error(exc, FLOOD_MEDIA) if _flood is not None else int(getattr(exc, "seconds", 0) or 0)
+            logging.warning("random gift notice paused; %s not attempted", len(recipients) - index)
+            return AnnounceResult(sent, failed, len(recipients) - index, wait), silent
+        except Exception as exc:
+            if type(exc).__name__ in {"PeerIdInvalidError", "UserIsBlockedError"}:
+                if _audience is not None:
+                    _audience.discard(user_id)
+                silent += 1
+            else:
+                logging.warning("random gift notice failed for %s", user_id, exc_info=True)
+                failed += 1
+        await asyncio.sleep(0.05)
+    return AnnounceResult(sent, failed), silent
+
+
 def command_user_id(text: str) -> int | None:
     parts = text.split()
     if len(parts) != 2:
@@ -928,7 +964,7 @@ def watermark_admin_note(lang: str | None, is_admin: bool) -> str | None:
     return t(lang, "wm.admin", zh=_watermarks.zh or missing_zh, en=_watermarks.en or missing_en)
 
 
-def settings_panel(preferences, user_id, preset, delivery, theme, lang, *, admin_forward, stars_enabled, is_admin):
+def settings_panel(preferences, user_id, preset, delivery, theme, lang, *, admin_forward, stars_enabled, is_admin, section: str = "home"):
     on = not preferences.watermark_hidden(user_id)
     text = setting_text(
         preset, delivery, theme, lang,
@@ -942,6 +978,7 @@ def settings_panel(preferences, user_id, preset, delivery, theme, lang, *, admin
         lang=lang,
         watermark_on=on,
         admin_watermark=is_admin,
+        section=section,
     )
     return text, rows
 
@@ -974,6 +1011,32 @@ def setting_text(
     return text + "\n\n" + t(code, "setting.hint")
 
 
+def _settings_back(code: str):
+    return [Button.inline(t(code, "setnav.back"), data=b"setnav:home")]
+
+
+def _settings_section(data: bytes) -> str:
+    raw = data.decode("ascii", "replace")
+    if raw.startswith("setnav:"):
+        name = raw.split(":", 1)[1]
+        if name in {"home", "layout", "delivery", "theme", "lang", "wm", "admin"}:
+            return name
+        return "home"
+    if raw.startswith("setting:"):
+        return "layout"
+    if raw.startswith("delivery:"):
+        return "delivery"
+    if raw.startswith("theme:"):
+        return "theme"
+    if raw.startswith("lang:"):
+        return "lang"
+    if raw.startswith(("wm:", "wmtext:")):
+        return "wm"
+    if raw.startswith(("fwdgate:", "stargate:")):
+        return "admin"
+    return "home"
+
+
 def setting_buttons(
     current: ThumbnailPreset,
     delivery: str,
@@ -983,45 +1046,79 @@ def setting_buttons(
     lang: str | None = None,
     watermark_on: bool = True,
     admin_watermark: bool = False,
+    section: str = "home",
 ) -> list[list[Button]]:
     code = normalize_lang(lang)
-    buttons = []
-    for preset in PRESETS:
-        marker = "✓ " if preset == current else ""
-        buttons.append(
-            Button.inline(
-                marker + preset_label(preset.count, preset.cols, preset.rows, code),
+    section = _settings_section(f"setnav:{section}".encode()) if section != "home" else "home"
+    if section == "admin" and admin_forward is None and stars_enabled is None and not admin_watermark:
+        section = "home"
+    theme_emoji = {
+        "potplayer": "🎬",
+        "black_bg": "🖤",
+        "white_bg": "🤍",
+        "pure_image": "🖼",
+        "minimal_black": "⬛",
+        "minimal_white": "⬜",
+    }
+    if section == "home":
+        rows = [
+            [
+                Button.inline(t(code, "setnav.layout"), data=b"setnav:layout"),
+                Button.inline(t(code, "setnav.delivery"), data=b"setnav:delivery"),
+            ],
+            [
+                Button.inline(t(code, "setnav.theme"), data=b"setnav:theme"),
+                Button.inline(t(code, "setnav.lang"), data=b"setnav:lang"),
+            ],
+            [Button.inline(t(code, "setnav.wm"), data=b"setnav:wm")],
+        ]
+        if admin_forward is not None or stars_enabled is not None or admin_watermark:
+            rows.append([Button.inline(t(code, "setnav.admin"), data=b"setnav:admin")])
+        return rows
+    if section == "layout":
+        choices = []
+        for preset in PRESETS:
+            marker = "✓ " if preset == current else ""
+            choices.append(Button.inline(
+                "🎞 " + marker + preset_label(preset.count, preset.cols, preset.rows, code),
                 data=f"setting:{preset.count}:{preset.cols}".encode("ascii"),
-            )
-        )
-    media_marker = "✓ " if delivery == DELIVERY_MEDIA else ""
-    file_marker = "✓ " if delivery == DELIVERY_FILE else ""
-    delivery_buttons = [
-        Button.inline(media_marker + delivery_label(DELIVERY_MEDIA, code), data=b"delivery:media"),
-        Button.inline(file_marker + delivery_label(DELIVERY_FILE, code), data=b"delivery:file"),
-    ]
-    theme_buttons: list[Button] = []
-    for theme_name in THEMES:
-        marker = "✓ " if theme_name == theme else ""
-        theme_buttons.append(
-            Button.inline(
-                marker + theme_label(theme_name, code),
+            ))
+        return [choices[:2], choices[2:], _settings_back(code)]
+    if section == "delivery":
+        return [
+            [Button.inline(
+                ("🖼 ✓ " if delivery == DELIVERY_MEDIA else "🖼 ") + delivery_label(DELIVERY_MEDIA, code),
+                data=b"delivery:media",
+            )],
+            [Button.inline(
+                ("📄 ✓ " if delivery == DELIVERY_FILE else "📄 ") + delivery_label(DELIVERY_FILE, code),
+                data=b"delivery:file",
+            )],
+            _settings_back(code),
+        ]
+    if section == "theme":
+        theme_buttons = []
+        for theme_name in THEMES:
+            marker = "✓ " if theme_name == theme else ""
+            theme_buttons.append(Button.inline(
+                f"{theme_emoji.get(theme_name, '🎨')} {marker}{theme_label(theme_name, code)}",
                 data=f"theme:{theme_name}".encode("ascii"),
-            )
-        )
-    theme_rows = [theme_buttons[i : i + 2] for i in range(0, len(theme_buttons), 2)]
-    lang_buttons = [
-        Button.inline(("✓ " if code == LANG_ZH else "") + LANG_LABELS[LANG_ZH], data=b"lang:zh"),
-        Button.inline(("✓ " if code == LANG_EN else "") + LANG_LABELS[LANG_EN], data=b"lang:en"),
-    ]
-    rows = [
-        buttons[:2],
-        buttons[2:],
-        delivery_buttons,
-        *theme_rows,
-        lang_buttons,
-        [Button.inline(t(code, "wm.button_on" if watermark_on else "wm.button_off"), data=b"wm:toggle")],
-    ]
+            ))
+        rows = [[button] for button in theme_buttons]
+        rows.append(_settings_back(code))
+        return rows
+    if section == "lang":
+        return [[
+            Button.inline(("🇨🇳 ✓ " if code == LANG_ZH else "🇨🇳 ") + LANG_LABELS[LANG_ZH], data=b"lang:zh"),
+            Button.inline(("🇬🇧 ✓ " if code == LANG_EN else "🇬🇧 ") + LANG_LABELS[LANG_EN], data=b"lang:en"),
+        ], _settings_back(code)]
+    if section == "wm":
+        rows = [[Button.inline(t(code, "wm.button_on" if watermark_on else "wm.button_off"), data=b"wm:toggle")]]
+        if admin_watermark:
+            rows.append([Button.inline(t(code, "wm.edit"), data=b"wmtext:edit")])
+        rows.append(_settings_back(code))
+        return rows
+    rows = []
     if admin_forward is not None:
         label = t(code, "fwdgate.on") if admin_forward else t(code, "fwdgate.off")
         rows.append([Button.inline(label, data=b"fwdgate:toggle")])
@@ -1030,24 +1127,13 @@ def setting_buttons(
         rows.append([Button.inline(label, data=b"stargate:toggle")])
     if admin_watermark:
         rows.append([Button.inline(t(code, "wm.edit"), data=b"wmtext:edit")])
+    rows.append(_settings_back(code))
     return rows
 
 
 def _button_style(data: bytes, text: str) -> str | None:
-    """Telegram only allows primary (blue), success (green), and danger (red)."""
-    raw = data.decode("ascii", "replace")
-    if raw.startswith("setting:"):
-        return "primary"
-    if raw.startswith("delivery:"):
-        return "success"
-    if raw.startswith("lang:"):
-        return "success" if text.startswith("✓") else "primary"
-    if raw.startswith("wmtext:"):
-        return "primary"
-    if raw.startswith(("fwdgate:", "stargate:", "wm:")):
-        if text.endswith("开") or text.lower().endswith("on"):
-            return "success"
-        return "danger"
+    """Settings buttons stay Telegram's default gray. Do not add style."""
+    del data, text
     return None
 
 
@@ -1205,7 +1291,7 @@ async def handle_command(
     is_allowed = access.is_allowed(user_id)
     buttons = None
     if user_id is not None and command != "bonus":
-        _bonus_wait.discard(user_id)
+        _bonus_wait.pop(user_id, None)
 
     if (
         command == "start"
@@ -1408,14 +1494,13 @@ async def handle_command(
             amount = bonus_amount(message.raw_text)
             bonus_labels = {"/bonus", menu_label("bonus", LANG_ZH), menu_label("bonus", LANG_EN)}
             if amount is None and (message.raw_text or "").strip() in bonus_labels:
-                if user_id is not None:
-                    _bonus_wait.add(user_id)
-                text = t(lang, "bonus.ask", max=BONUS_MAX)
+                text = t(lang, "bonus.pick")
+                buttons = bonus_mode_buttons(lang)
             elif amount is None:
                 text = t(lang, "bonus.bad", max=BONUS_MAX)
             else:
-                _bonus_wait.discard(user_id)
-                targets = ungranted_user_ids(access, task_log, preferences)
+                _bonus_wait.pop(user_id, None)
+                targets = bonus_user_ids(access, task_log, preferences)
                 count = task_log.add_stored_many(targets, amount)
                 text = t(lang, "bonus.done", count=count, amount=amount)
     elif command == "merge":
@@ -1947,11 +2032,42 @@ def guests_closed(access: AccessControl, guest_gate: "GuestGate | None", user_id
     return not access.has_grant(user_id)
 
 
+def bonus_mode_buttons(lang: str | None):
+    return [
+        [Button.inline(t(lang, "bonus.mode_fixed"), data=b"bonus:fixed")],
+        [Button.inline(t(lang, "bonus.mode_random"), data=b"bonus:random")],
+        [Button.inline(t(lang, "bonus.mode_one"), data=b"bonus:one")],
+    ]
+
+
 def bonus_amount(text: str | None) -> int | None:
     parts = (text or "").split()
     if len(parts) < 2:
         return None
     return _parse_bonus(parts[1])
+
+
+def bonus_range(text: str | None) -> tuple[int, int] | None:
+    raw = (text or "").strip().replace("，", " ").replace(",", " ").replace("-", " ").replace("—", " ")
+    parts = raw.split()
+    if len(parts) != 2:
+        return None
+    low = _parse_bonus(parts[0])
+    high = _parse_bonus(parts[1])
+    if low is None or high is None or low > high:
+        return None
+    return low, high
+
+
+def bonus_target(text: str | None) -> tuple[int, int] | None:
+    parts = (text or "").strip().replace("，", " ").split()
+    if len(parts) != 2 or not parts[0].isdigit():
+        return None
+    user_id = int(parts[0])
+    amount = _parse_bonus(parts[1])
+    if user_id <= 0 or amount is None:
+        return None
+    return user_id, amount
 
 
 def plain_bonus_amount(text: str | None) -> int | None:
@@ -1979,6 +2095,17 @@ def ungranted_user_ids(access: AccessControl, task_log: "TaskLog | None", prefer
         found.update(int(item) for item in getattr(preferences, "theme_modes", {}))
         found.update(int(item) for item in getattr(preferences, "languages", {}))
     return sorted(user_id for user_id in found if user_id > 0 and not access.has_grant(user_id))
+
+
+def bonus_user_ids(access: AccessControl, task_log: "TaskLog | None", preferences: UserPreferences | None) -> list[int]:
+    """Everyone who has already appeared, including allowed users and admins."""
+    found: set[int] = set(ungranted_user_ids(access, task_log, preferences))
+    found.update(int(item) for item in access.user_ids)
+    found.update(int(item) for item in access.timed)
+    found.update(int(item) for item in access.admin_ids)
+    if _audience is not None:
+        found.update(int(item) for item in _audience.ids())
+    return sorted(user_id for user_id in found if user_id > 0)
 
 
 def guest_switch_text(enabled: bool, known: int, lang: str | None = None) -> str:
@@ -3668,6 +3795,7 @@ async def poll() -> None:
         proxy=settings.mt_proxy,
         receive_updates=True,
         connection=ConnectionTcpKeepalive,
+        use_ipv6=os.getenv("USE_IPV6", "").strip().lower() in {"1", "true", "yes"},
         auto_reconnect=True,
         flood_sleep_threshold=0,
     )
@@ -3769,7 +3897,7 @@ async def poll() -> None:
             _audience.note(sender)
         action = private_menu_action(event.message)
         if action:
-            _bonus_wait.discard(event.sender_id)
+            _bonus_wait.pop(event.sender_id, None)
             _watermark_wait.pop(event.sender_id, None)
             if not action.startswith("/announce"):
                 _announce_wait.discard(event.sender_id)
@@ -3801,24 +3929,61 @@ async def poll() -> None:
             return
         if event.is_private and event.sender_id in _bonus_wait and access.is_admin(event.sender_id):
             if getattr(event.message, "media", None) or extract_video(event.message):
-                _bonus_wait.discard(event.sender_id)
+                _bonus_wait.pop(event.sender_id, None)
             else:
-                amount = plain_bonus_amount(event.raw_text)
-                if amount is None:
-                    await mt_client.send_message(
-                        event.chat_id,
-                        f"请发送 1 到 {BONUS_MAX} 的整数，或点其他按钮取消。",
-                        reply_to=event.message.id,
-                        buttons=main_menu(True),
-                    )
-                    return
-                _bonus_wait.discard(event.sender_id)
-                targets = ungranted_user_ids(access, task_log, preferences)
-                count = task_log.add_stored_many(targets, amount)
                 lang = preferences.get_lang(event.sender_id)
+                mode = _bonus_wait.get(event.sender_id)
+                reply = None
+                if mode == "random":
+                    span = bonus_range(event.raw_text)
+                    if span is None:
+                        reply = t(lang, "bonus.bad_random")
+                    else:
+                        low, high = span
+                        targets = bonus_user_ids(access, task_log, preferences)
+                        amounts = {uid: random.randint(low, high) for uid in targets}
+                        count = task_log.add_gifts(amounts)
+                        _bonus_wait.pop(event.sender_id, None)
+                        notice, silent = await _notify_random_gifts(mt_client, preferences, amounts)
+                        reply = t(lang, "bonus.done_random", count=count, low=low, high=high, total=sum(amounts.values()))
+                        if notice.wait:
+                            reply += "\n\n" + t(
+                                lang,
+                                "bonus.notice_partial",
+                                sent=notice.sent,
+                                failed=notice.failed,
+                                unsent=notice.unsent,
+                                wait=describe_wait(notice.wait, lang),
+                            )
+                        else:
+                            reply += "\n\n" + t(
+                                lang,
+                                "bonus.notice_done",
+                                sent=notice.sent,
+                                failed=notice.failed,
+                                silent=silent,
+                            )
+                elif mode == "one":
+                    target = bonus_target(event.raw_text)
+                    if target is None:
+                        reply = t(lang, "bonus.bad_one")
+                    else:
+                        user_target, amount = target
+                        task_log.add_stored_many([user_target], amount)
+                        _bonus_wait.pop(event.sender_id, None)
+                        reply = t(lang, "bonus.done_one", user_id=user_target, amount=amount)
+                else:
+                    amount = plain_bonus_amount(event.raw_text)
+                    if amount is None:
+                        reply = t(lang, "bonus.plain_bad", max=BONUS_MAX)
+                    else:
+                        _bonus_wait.pop(event.sender_id, None)
+                        targets = bonus_user_ids(access, task_log, preferences)
+                        count = task_log.add_stored_many(targets, amount)
+                        reply = t(lang, "bonus.done", count=count, amount=amount)
                 await mt_client.send_message(
                     event.chat_id,
-                    t(lang, "bonus.done", count=count, amount=amount),
+                    reply,
                     reply_to=event.message.id,
                     buttons=main_menu(True, lang),
                 )
@@ -3921,6 +4086,25 @@ async def poll() -> None:
                 )
             return
         _start_generation(event.message)
+
+    @mt_client.on(events.CallbackQuery(pattern=b"^bonus:"))
+    async def on_bonus_mode(event: events.CallbackQuery.Event) -> None:
+        if not access.is_admin(event.sender_id):
+            await event.answer("只有管理员可以加次数。", alert=True)
+            return
+        mode = (event.data or b"").decode(errors="ignore").split(":", 1)[-1]
+        prompts = {"fixed": "bonus.ask", "random": "bonus.ask_random", "one": "bonus.ask_one"}
+        if mode not in prompts:
+            await event.answer()
+            return
+        _bonus_wait[event.sender_id] = mode
+        lang = preferences.get_lang(event.sender_id)
+        prompt = t(lang, prompts[mode], max=BONUS_MAX)
+        await event.answer()
+        try:
+            await event.edit(prompt, buttons=None)
+        except Exception:
+            await mt_client.send_message(event.chat_id, prompt, buttons=main_menu(True, lang))
 
     @mt_client.on(events.CallbackQuery(pattern=b"^reuse:"))
     async def on_reuse(event: events.CallbackQuery.Event) -> None:
@@ -4062,7 +4246,7 @@ async def poll() -> None:
             buttons=main_menu(is_admin, chosen),
         )
 
-    @mt_client.on(events.CallbackQuery(pattern=b"^(setting|delivery|theme|fwdgate|lang|stargate|wm|wmtext):"))
+    @mt_client.on(events.CallbackQuery(pattern=b"^(setting|delivery|theme|fwdgate|lang|stargate|wm|wmtext|setnav):"))
     async def on_setting(event: events.CallbackQuery.Event) -> None:
         user_id = event.sender_id
         lang = preferences.get_lang(user_id)
@@ -4078,6 +4262,22 @@ async def poll() -> None:
         theme = preferences.get_theme(user_id)
         admin_forward = forward.enabled if access.is_admin(user_id) and forward is not None else None
         keyboard_lang = None
+        section = _settings_section(event.data or b"")
+        if event.data.startswith(b"setnav:"):
+            if section == "admin" and not access.is_admin(user_id):
+                await event.answer(t(lang, "setting.no_right"), alert=True)
+                return
+            await event.answer()
+            text, rows = settings_panel(
+                preferences, user_id, preset, delivery, theme, lang,
+                admin_forward=admin_forward,
+                stars_enabled=_stars.enabled if access.is_admin(user_id) and _stars is not None else None,
+                is_admin=access.is_admin(user_id),
+                section=section,
+            )
+            if not await show_colored_settings(event.chat_id, text, rows, message_id=event.message_id):
+                await event.edit(text, buttons=rows)
+            return
         if event.data.startswith(b"wmtext:"):
             if not access.is_admin(user_id) or _watermarks is None:
                 await event.answer(t(lang, "setting.no_right"), alert=True)
@@ -4101,6 +4301,7 @@ async def poll() -> None:
                 admin_forward=admin_forward,
                 stars_enabled=_stars.enabled if access.is_admin(user_id) and _stars is not None else None,
                 is_admin=access.is_admin(user_id),
+                section="wm",
             )
             if not await show_colored_settings(event.chat_id, text, rows, message_id=event.message_id):
                 await event.edit(text, buttons=rows)
@@ -4118,6 +4319,7 @@ async def poll() -> None:
                 admin_forward=admin_forward,
                 stars_enabled=_stars.enabled if access.is_admin(user_id) and _stars is not None else None,
                 is_admin=True,
+                section="admin",
             )
             if not await show_colored_settings(event.chat_id, text, rows, message_id=event.message_id):
                 await event.edit(text, buttons=rows)
@@ -4134,6 +4336,7 @@ async def poll() -> None:
                 admin_forward=admin_forward,
                 stars_enabled=_stars.enabled,
                 is_admin=True,
+                section="admin",
             )
             if not await show_colored_settings(event.chat_id, text, rows, message_id=event.message_id):
                 await event.edit(text, buttons=rows)
@@ -4175,6 +4378,7 @@ async def poll() -> None:
                 admin_forward=admin_forward,
                 stars_enabled=_stars.enabled if access.is_admin(user_id) and _stars is not None else None,
                 is_admin=access.is_admin(user_id),
+                section=section,
             )
             if not await show_colored_settings(event.chat_id, text, rows, message_id=event.message_id):
                 await event.edit(text, buttons=rows)

@@ -125,7 +125,7 @@ class BotCommandTests(unittest.TestCase):
         from pathlib import Path
 
         from app.access_control import AccessControl
-        from app.bot import GuestGate, bonus_amount, plain_bonus_amount, ungranted_user_ids
+        from app.bot import GuestGate, bonus_amount, bonus_range, bonus_target, plain_bonus_amount, ungranted_user_ids
         from app.task_log import TaskLog
 
         self.assertEqual(bonus_amount("/bonus 20"), 20)
@@ -133,6 +133,11 @@ class BotCommandTests(unittest.TestCase):
         self.assertIsNone(bonus_amount("/bonus"))
         self.assertEqual(plain_bonus_amount("15"), 15)
         self.assertIsNone(plain_bonus_amount("十五"))
+        self.assertEqual(bonus_range("1 5"), (1, 5))
+        self.assertEqual(bonus_range("1-5"), (1, 5))
+        self.assertIsNone(bonus_range("5 1"))
+        self.assertEqual(bonus_target("123456789 20"), (123456789, 20))
+        self.assertIsNone(bonus_target("abc 20"))
         with tempfile.TemporaryDirectory() as directory:
             access = AccessControl(Path(directory) / "access.json", frozenset({1}), open_access=True)
             access.user_ids.add(2)
@@ -141,6 +146,8 @@ class BotCommandTests(unittest.TestCase):
             log.quota["9"] = {"stored": 0}
             prefs = type("P", (), {"values": {9: object(), 1: object()}, "delivery_modes": {}, "theme_modes": {}})()
             self.assertEqual(ungranted_user_ids(access, log, prefs), [9])
+            from app.bot import bonus_user_ids
+            self.assertEqual(bonus_user_ids(access, log, prefs), [1, 2, 9])
             gate = GuestGate(Path(directory) / "guest.json")
             self.assertTrue(gate.enabled)
             gate.enabled = False
