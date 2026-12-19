@@ -200,6 +200,36 @@ class ChunkCacheTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(registration.layout_checked)
         self.assertEqual(client.calls, mtproto_range.CHUNK_READ_ATTEMPTS)
+        self.assertIsNone(registration.failure)
+
+    async def test_one_failed_chunk_does_not_block_the_next(self) -> None:
+        from app import mtproto_range
+
+        class FailChunkZero(FakeTelegramClient):
+            def iter_download(self, _media, *, offset, chunk_size, file_size, **_kwargs):
+                self.calls += 1
+
+                async def chunks():
+                    if offset == 0:
+                        raise ConnectionError("down")
+                    yield bytes([offset // chunk_size]) * min(chunk_size, file_size - offset)
+
+                return chunks()
+
+        previous = mtproto_range.CHUNK_RETRY_PAUSE
+        mtproto_range.CHUNK_RETRY_PAUSE = 0.0
+        try:
+            client = FailChunkZero()
+            server = MTProtoRangeServer(client, chunk_size=8, cache_bytes=16)
+            registration = MediaRegistration(object(), 24, "test.mp4", budget=16)
+            with self.assertRaises(ConnectionError):
+                await server._get_chunk("source", registration, 0)
+            nxt = await server._get_chunk("source", registration, 1)
+        finally:
+            mtproto_range.CHUNK_RETRY_PAUSE = previous
+
+        self.assertIsNone(registration.failure)
+        self.assertEqual(nxt, bytes([1]) * 8)
 
 
 if __name__ == "__main__":

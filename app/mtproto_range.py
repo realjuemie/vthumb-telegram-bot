@@ -232,7 +232,6 @@ class MTProtoRangeServer:
         except Exception as exc:
             if not _transient_read_error(exc):
                 raise
-            registration.failure = exc
             logging.warning(
                 "media connection dropped before the file could be read (%s)",
                 type(exc).__name__,
@@ -273,8 +272,11 @@ class MTProtoRangeServer:
                     else:
                         await self._write_span(response, key, registration, offset, length)
             await response.write_eof()
-        except ConnectionError as exc:
-            registration.failure = exc
+        except ConnectionError:
+            # One dropped read must not stick on the file. Latching it made
+            # every later frame seek fail, so a normal video came out with
+            # only the first tile.
+            logging.warning("MTProto range request stopped (ConnectionError)")
         except Exception as exc:
             registration.failure = exc
             logging.warning("MTProto range request stopped (%s)", type(exc).__name__)
