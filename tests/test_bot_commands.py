@@ -154,6 +154,45 @@ class BotCommandTests(unittest.TestCase):
             gate._save()
             self.assertFalse(GuestGate(Path(directory) / "guest.json").enabled)
 
+    def test_blind_box_opens_once_and_then_expires(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        import app.bot as bot
+        from app.bot import BlindBoxStore, format_box_until
+        from app.i18n import t
+
+        async def check() -> None:
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "blind_boxes.json"
+                store = BlindBoxStore(path)
+                box_id, expires = await store.create(1, 5, 24, now=1_700_000_000)
+                self.assertEqual(expires, 1_700_000_000 + 24 * 3600)
+                self.assertIn(":", format_box_until(expires))
+                original = bot.random.randint
+                bot.random.randint = lambda low, high: 3
+                try:
+                    opened = await store.claim(box_id, 9, now=1_700_000_100)
+                finally:
+                    bot.random.randint = original
+                self.assertEqual(opened, ("ok", 3))
+                self.assertEqual(await store.claim(box_id, 9, now=1_700_000_200), ("again", 3))
+                self.assertEqual((await store.claim(box_id, 8, now=expires))[0], "expired")
+                self.assertEqual((await store.claim(box_id, 8, now=expires + 5))[0], "expired_again")
+                self.assertEqual((await store.claim("missing", 1, now=1))[0], "missing")
+                reloaded = BlindBoxStore(path)
+                self.assertEqual(await reloaded.claim(box_id, 9, now=1_700_000_300), ("again", 3))
+
+        asyncio.run(check())
+        notice = t("zh", "bonus.box_notice", hours=48, until="2026-12-21 18:00")
+        self.assertIn("您收到一个次数盲盒🎁", notice)
+        self.assertNotIn("免费", notice)
+        self.assertNotIn("allowance", t("en", "bonus.box_notice", hours=48, until="2026-12-21 18:00").lower())
+        self.assertIn("48", notice)
+        self.assertIn("2026-12-21 18:00", notice)
+        self.assertIn("3", t("en", "bonus.box_opened", amount=3))
+        self.assertIn("expired", t("en", "bonus.box_expired").lower())
+
     def test_extracts_add_user_id(self) -> None:
         self.assertEqual(command_user_id("/add 123456789"), 123456789)
 

@@ -215,15 +215,15 @@ _STRINGS: dict[str, dict[str, str]] = {
         "en": "Choose how to add credits.\nThis adds system-gift credits only, not the daily allowance or check-in.\nTap another button to cancel.",
     },
     "bonus.mode_fixed": {"zh": "全部人固定次数", "en": "Fixed amount for everyone"},
-    "bonus.mode_random": {"zh": "全部人随机次数", "en": "Random amount for everyone"},
+    "bonus.mode_random": {"zh": "🎁 盲盒", "en": "🎁 Mystery box"},
     "bonus.mode_one": {"zh": "指定人加次数", "en": "Add credits to one person"},
     "bonus.ask": {
         "zh": "请发送要增加的次数，1 到 {max}。\n加给已经出现过的所有人，包括授权用户和管理员。",
         "en": "Send a number from 1 to {max}.\nIt goes to everyone who has already appeared, including allowed users and admins.",
     },
     "bonus.ask_random": {
-        "zh": "请发送随机范围，例如 1 5。\n每人在这个范围内随机加一次。\n两个数都要在 1 到 {max}。",
-        "en": "Send a range, for example 1 5.\nEach person gets one random amount in that range.\nBoth numbers must be from 1 to {max}.",
+        "zh": "请发送随机范围，例如 1 5。\n两个数都要在 1 到 {max}，小的在前。\n发完再选 24、48 或 72 小时。次数要等用户自己打开才加上。",
+        "en": "Send a range, for example 1 5.\nBoth numbers from 1 to {max}, smaller first.\nThen pick 24, 48, or 72 hours. Credits are added only when someone opens it.",
     },
     "bonus.ask_one": {
         "zh": "请发送用户 ID 和次数，例如 123456789 20。\n次数范围 1 到 {max}。\n授权用户和管理员也会加上。",
@@ -244,6 +244,49 @@ _STRINGS: dict[str, dict[str, str]] = {
     "bonus.random_notice": {
         "zh": "🎲 次数盲盒开了\n\n没有人提前知道数字。\n你拆到的是 {amount} 次。\n\n这 {amount} 次已经加入系统赠送次数。",
         "en": "🎲 Credit mystery box\n\nNobody knew the number ahead of time.\nYou opened {amount}.\n\nThese {amount} credits are now in your system gifts.",
+    },
+    "bonus.pick_life": {
+        "zh": "范围是 {low} 到 {high} 次。\n再选有效期。发出去之后，用户在时间内点按钮才会得到随机次数。",
+        "en": "The range is {low} to {high}.\nPick how long it stays open. Credits are added only when someone taps the button in time.",
+    },
+    "bonus.life_24": {"zh": "24 小时", "en": "24 hours"},
+    "bonus.life_48": {"zh": "48 小时", "en": "48 hours"},
+    "bonus.life_72": {"zh": "72 小时", "en": "72 hours"},
+    "bonus.life_bad": {
+        "zh": "请先发送范围，再选有效期。",
+        "en": "Send the range first, then pick how long it lasts.",
+    },
+    "bonus.box_sent": {
+        "zh": "盲盒已发出。\n每人 {low} 到 {high} 次，有效期 {hours} 小时，到 {until}。",
+        "en": "Mystery box sent.\nEach open is {low} to {high}, valid {hours} hours, until {until}.",
+    },
+    "bonus.box_mail": {
+        "zh": "通知已发给 {sent} 人，失败 {failed} 人。\n还有 {silent} 人没和机器人私聊过，所以没有按钮，也不会得到次数。",
+        "en": "Notices sent to {sent}, failed {failed}.\n{silent} more have no private chat, so they got no button and no credits.",
+    },
+    "bonus.box_mail_partial": {
+        "zh": "通知发出 {sent} 人，失败 {failed} 人，还有 {unsent} 人没发。\nTelegram 还在限制发送，大约 {wait}。\n没收到按钮的人打不开，也不会得到次数。",
+        "en": "Notices sent {sent}, failed {failed}, not attempted {unsent}.\nTelegram is still limiting sends for about {wait}.\nPeople who never got the button cannot open it and get nothing.",
+    },
+    "bonus.box_notice": {
+        "zh": "您收到一个次数盲盒🎁\n\n点下面的按钮打开。\n打开后会随机得到系统赠送次数。\n\n⏰ 有效期 {hours} 小时\n截止 {until}（北京时间）",
+        "en": "You received a credit mystery box 🎁\n\nTap the button below to open it.\nYou will get a random system-gift amount.\n\n⏰ Valid for {hours} hours\nUntil {until} (Beijing time)",
+    },
+    "bonus.box_open": {"zh": "🎁 打开盲盒", "en": "🎁 Open"},
+    "bonus.box_opened": {
+        "zh": "🎉 盲盒已打开\n\n你得到 {amount} 次。\n已经加进系统赠送。",
+        "en": "🎉 Box opened\n\nYou got {amount} credits.\nThey're in your system gifts now.",
+    },
+    "bonus.box_expired": {
+        "zh": "⌛ 盲盒已过期\n\n这次过了有效期。\n打不开了。",
+        "en": "⌛ This box has expired\n\nThe time ran out.\nIt can't be opened.",
+    },
+    "bonus.box_again": {"zh": "你已经开过这个盲盒了。", "en": "You already opened this box."},
+    "bonus.box_expired_again": {"zh": "这个盲盒已经过期了。", "en": "This box has already expired."},
+    "bonus.box_missing": {"zh": "这个盲盒不存在。", "en": "This box is gone."},
+    "bonus.box_flood": {
+        "zh": "Telegram 还在限制发送，大约 {wait}。这次没有发出去。",
+        "en": "Telegram is still limiting sends for about {wait}. Nothing was sent.",
     },
     "bonus.notice_done": {
         "zh": "已私聊通知 {sent} 人，失败 {failed} 人。\n还有 {silent} 人没和机器人私聊过，次数已加上，但通知发不出去。",

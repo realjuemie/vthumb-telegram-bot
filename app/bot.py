@@ -229,7 +229,9 @@ _stars: StarsGate | None = None
 _star_ledger: StarsLedger | None = None
 _task_log: TaskLog | None = None
 _announce_wait: set[int] = set()
-_bonus_wait: dict[int, str] = {}
+_bonus_wait: dict[int, Any] = {}
+_blind_boxes: Any = None
+BOX_HOURS = (24, 48, 72)
 _watermark_wait: dict[int, dict] = {}
 _watermarks: "WatermarkStore | None" = None
 _announce_drafts: dict[str, dict] = {}
@@ -946,6 +948,46 @@ async def _notify_random_gifts(
                 silent += 1
             else:
                 logging.warning("random gift notice failed for %s", user_id, exc_info=True)
+                failed += 1
+        await asyncio.sleep(0.05)
+    return AnnounceResult(sent, failed), silent
+
+
+async def _send_blind_box_notices(
+    client: TelegramClient,
+    preferences: UserPreferences,
+    targets: list[int],
+    *,
+    box_id: str,
+    hours: int,
+    until: str,
+) -> tuple[AnnounceResult, int]:
+    """Send the unopened box. Credits are added only when someone taps it."""
+    wait = _flood.remaining(FLOOD_MEDIA) if _flood is not None else 0
+    if wait > 0:
+        return AnnounceResult(0, 0, len(targets), wait), 0
+    sent = 0
+    failed = 0
+    silent = 0
+    button_data = f"box:{box_id}".encode()
+    for index, user_id in enumerate(targets):
+        lang = preferences.get_lang(user_id)
+        text = t(lang, "bonus.box_notice", hours=hours, until=until)
+        buttons = [[Button.inline(t(lang, "bonus.box_open"), data=button_data)]]
+        try:
+            await client.send_message(user_id, text, buttons=buttons, link_preview=False)
+            sent += 1
+        except FloodWaitError as exc:
+            wait = _flood.note_error(exc, FLOOD_MEDIA) if _flood is not None else int(getattr(exc, "seconds", 0) or 0)
+            logging.warning("blind box notice paused; %s not attempted", len(targets) - index)
+            return AnnounceResult(sent, failed, len(targets) - index, wait), silent
+        except Exception as exc:
+            if type(exc).__name__ in {"PeerIdInvalidError", "UserIsBlockedError"}:
+                if _audience is not None:
+                    _audience.discard(user_id)
+                silent += 1
+            else:
+                logging.warning("blind box notice failed for %s", user_id, exc_info=True)
                 failed += 1
         await asyncio.sleep(0.05)
     return AnnounceResult(sent, failed), silent
@@ -2211,6 +2253,90 @@ def bonus_user_ids(access: AccessControl, task_log: "TaskLog | None", preference
     if _audience is not None:
         found.update(int(item) for item in _audience.ids())
     return sorted(user_id for user_id in found if user_id > 0)
+
+
+def format_box_until(expires_at: int) -> str:
+    clock = datetime.fromtimestamp(int(expires_at), timezone(timedelta(hours=8)))
+    return clock.strftime("%Y-%m-%d %H:%M")
+
+
+def blind_box_hour_buttons(lang: str | None):
+    return [
+        [Button.inline(t(lang, f"bonus.life_{hours}"), data=f"bonus:life:{hours}".encode())]
+        for hours in BOX_HOURS
+    ]
+
+
+class BlindBoxStore:
+    """A mystery box is opened later, once, inside its own deadline."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock = asyncio.Lock()
+        self.boxes: dict[str, dict] = {}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, json.JSONDecodeError):
+            logging.warning("blind box file could not be read")
+            return
+        boxes = payload.get("boxes") if isinstance(payload, dict) else None
+        if isinstance(boxes, dict):
+            self.boxes = boxes
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps({"boxes": self.boxes}, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(self.path)
+
+    async def create(self, low: int, high: int, hours: int, now: float | None = None) -> tuple[str, int]:
+        moment = time.time() if now is None else float(now)
+        expires = int(moment) + int(hours) * 3600
+        box_id = secrets.token_hex(4)
+        async with self.lock:
+            cutoff = int(moment) - 7 * 24 * 3600
+            self.boxes = {
+                key: box
+                for key, box in self.boxes.items()
+                if int(box.get("expires_at") or 0) >= cutoff
+            }
+            self.boxes[box_id] = {
+                "low": int(low),
+                "high": int(high),
+                "hours": int(hours),
+                "expires_at": expires,
+                "claims": {},
+                "expired_told": [],
+            }
+            self._save()
+        return box_id, expires
+
+    async def claim(self, box_id: str, user_id: int, now: float | None = None) -> tuple[str, int | None]:
+        moment = time.time() if now is None else float(now)
+        async with self.lock:
+            box = self.boxes.get(box_id)
+            if not isinstance(box, dict):
+                return "missing", None
+            key = str(int(user_id))
+            claims = box.setdefault("claims", {})
+            if key in claims:
+                return "again", int(claims[key])
+            told = box.setdefault("expired_told", [])
+            if int(moment) >= int(box.get("expires_at") or 0):
+                if int(user_id) in told:
+                    return "expired_again", None
+                told.append(int(user_id))
+                self._save()
+                return "expired", None
+            amount = random.randint(int(box["low"]), int(box["high"]))
+            claims[key] = amount
+            self._save()
+            return "ok", amount
 
 
 def guest_switch_text(enabled: bool, known: int, lang: str | None = None) -> str:
@@ -4082,7 +4208,8 @@ async def poll() -> None:
         daily_limit=settings.guest_daily_limit,
     )
     _task_log = task_log
-    global _audience
+    global _audience, _blind_boxes
+    _blind_boxes = BlindBoxStore(Path(settings.access_file).with_name("blind_boxes.json"))
     _audience = Audience(Path(settings.access_file).with_name("audience.json"))
     known = set(_audience.ids())
     known.update(task_log.known_user_ids())
@@ -4199,35 +4326,26 @@ async def poll() -> None:
                 lang = preferences.get_lang(event.sender_id)
                 mode = _bonus_wait.get(event.sender_id)
                 reply = None
-                if mode == "random":
+                buttons = main_menu(True, lang)
+                if isinstance(mode, dict) and mode.get("kind") == "hours":
+                    span = bonus_range(event.raw_text)
+                    if span is None:
+                        reply = t(lang, "bonus.bad_random")
+                        buttons = blind_box_hour_buttons(lang)
+                    else:
+                        low, high = span
+                        _bonus_wait[event.sender_id] = {"kind": "hours", "low": low, "high": high}
+                        reply = t(lang, "bonus.pick_life", low=low, high=high)
+                        buttons = blind_box_hour_buttons(lang)
+                elif mode == "random":
                     span = bonus_range(event.raw_text)
                     if span is None:
                         reply = t(lang, "bonus.bad_random")
                     else:
                         low, high = span
-                        targets = bonus_user_ids(access, task_log, preferences)
-                        amounts = {uid: random.randint(low, high) for uid in targets}
-                        count = task_log.add_gifts(amounts)
-                        _bonus_wait.pop(event.sender_id, None)
-                        notice, silent = await _notify_random_gifts(mt_client, preferences, amounts)
-                        reply = t(lang, "bonus.done_random", count=count, low=low, high=high, total=sum(amounts.values()))
-                        if notice.wait:
-                            reply += "\n\n" + t(
-                                lang,
-                                "bonus.notice_partial",
-                                sent=notice.sent,
-                                failed=notice.failed,
-                                unsent=notice.unsent,
-                                wait=describe_wait(notice.wait, lang),
-                            )
-                        else:
-                            reply += "\n\n" + t(
-                                lang,
-                                "bonus.notice_done",
-                                sent=notice.sent,
-                                failed=notice.failed,
-                                silent=silent,
-                            )
+                        _bonus_wait[event.sender_id] = {"kind": "hours", "low": low, "high": high}
+                        reply = t(lang, "bonus.pick_life", low=low, high=high)
+                        buttons = blind_box_hour_buttons(lang)
                 elif mode == "one":
                     target = bonus_target(event.raw_text)
                     if target is None:
@@ -4250,7 +4368,7 @@ async def poll() -> None:
                     event.chat_id,
                     reply,
                     reply_to=event.message.id,
-                    buttons=main_menu(True, lang),
+                    buttons=buttons,
                 )
                 return
         if event.is_private and event.sender_id in _watermark_wait and _watermarks is not None:
@@ -4357,19 +4475,98 @@ async def poll() -> None:
         if not access.is_admin(event.sender_id):
             await event.answer("只有管理员可以加次数。", alert=True)
             return
-        mode = (event.data or b"").decode(errors="ignore").split(":", 1)[-1]
+        raw = (event.data or b"").decode(errors="ignore")
+        parts = raw.split(":")
+        lang = preferences.get_lang(event.sender_id)
+        if len(parts) == 3 and parts[1] == "life":
+            draft = _bonus_wait.get(event.sender_id)
+            hours_text = parts[2]
+            if hours_text not in {"24", "48", "72"} or not isinstance(draft, dict) or draft.get("kind") != "hours":
+                await event.answer(t(lang, "bonus.life_bad"), alert=True)
+                return
+            if _blind_boxes is None or task_log is None:
+                await event.answer(t(lang, "bonus.box_missing"), alert=True)
+                return
+            paused = _flood.remaining(FLOOD_MEDIA) if _flood is not None else 0
+            if paused > 0:
+                await event.answer(t(lang, "bonus.box_flood", wait=describe_wait(paused, lang)), alert=True)
+                return
+            hours = int(hours_text)
+            low, high = int(draft["low"]), int(draft["high"])
+            _bonus_wait.pop(event.sender_id, None)
+            box_id, expires = await _blind_boxes.create(low, high, hours)
+            until = format_box_until(expires)
+            targets = bonus_user_ids(access, task_log, preferences)
+            notice, silent = await _send_blind_box_notices(
+                mt_client,
+                preferences,
+                targets,
+                box_id=box_id,
+                hours=hours,
+                until=until,
+            )
+            reply = t(lang, "bonus.box_sent", low=low, high=high, hours=hours, until=until)
+            if notice.wait:
+                reply += "\n\n" + t(
+                    lang,
+                    "bonus.box_mail_partial",
+                    sent=notice.sent,
+                    failed=notice.failed,
+                    unsent=notice.unsent,
+                    wait=describe_wait(notice.wait, lang),
+                )
+            else:
+                reply += "\n\n" + t(
+                    lang,
+                    "bonus.box_mail",
+                    sent=notice.sent,
+                    failed=notice.failed,
+                    silent=silent,
+                )
+            await event.answer()
+            try:
+                await event.edit(reply, buttons=None)
+            except Exception:
+                await mt_client.send_message(event.chat_id, reply, buttons=main_menu(True, lang))
+            return
+        mode = parts[-1] if len(parts) == 2 else ""
         prompts = {"fixed": "bonus.ask", "random": "bonus.ask_random", "one": "bonus.ask_one"}
         if mode not in prompts:
             await event.answer()
             return
         _bonus_wait[event.sender_id] = mode
-        lang = preferences.get_lang(event.sender_id)
         prompt = t(lang, prompts[mode], max=BONUS_MAX)
         await event.answer()
         try:
             await event.edit(prompt, buttons=None)
         except Exception:
             await mt_client.send_message(event.chat_id, prompt, buttons=main_menu(True, lang))
+
+    @mt_client.on(events.CallbackQuery(pattern=b"^box:"))
+    async def on_blind_box(event: events.CallbackQuery.Event) -> None:
+        box_id = (event.data or b"").decode(errors="ignore").split(":", 1)[-1]
+        lang = preferences.get_lang(event.sender_id)
+        if _blind_boxes is None or not box_id:
+            await event.answer(t(lang, "bonus.box_missing"), alert=True)
+            return
+        status, amount = await _blind_boxes.claim(box_id, event.sender_id)
+        if status == "missing":
+            await event.answer(t(lang, "bonus.box_missing"), alert=True)
+            return
+        if status == "again":
+            await event.answer(t(lang, "bonus.box_again"), alert=True)
+            return
+        if status == "expired_again":
+            await event.answer(t(lang, "bonus.box_expired_again"), alert=True)
+            return
+        await event.answer()
+        await delete_own_message(mt_client, event.chat_id, event.message_id)
+        if status == "ok" and amount is not None and task_log is not None:
+            task_log.add_gifts({int(event.sender_id): int(amount)})
+            text = t(lang, "bonus.box_opened", amount=amount)
+        else:
+            text = t(lang, "bonus.box_expired")
+        await mt_client.send_message(event.chat_id, text, link_preview=False)
 
     @mt_client.on(events.CallbackQuery(pattern=b"^reuse:"))
     async def on_reuse(event: events.CallbackQuery.Event) -> None:
