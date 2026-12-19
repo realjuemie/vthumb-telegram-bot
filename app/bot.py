@@ -35,6 +35,9 @@ from .task_log import TaskLog, content_key, file_key
 from .user_preferences import (
     DELIVERY_FILE,
     DELIVERY_MEDIA,
+    PACK_MERGED,
+    PACK_MODES,
+    PACK_SEPARATE,
     PRESETS,
     PRESETS_BY_KEY,
     THEME_LABELS,
@@ -54,6 +57,7 @@ from .i18n import (
     menu_label,
     menu_rows as localized_menu_rows,
     normalize_lang,
+    pack_label as pack_label_for,
     preset_label,
     t,
     theme_label,
@@ -109,7 +113,8 @@ MENU_ACTIONS = menu_actions()
 MERGE_DEFAULT_COUNT = 2          # bare /merge picks this many
 MERGE_MAX_COUNT     = 20         # Telegram media_group caps at 10 per batch
 MERGE_MIN_COUNT     = 1
-MERGE_DEBOUNCE_SEC  = 5.0        # wait this long after last media before firing
+MERGE_DEBOUNCE_SEC  = 120.0      # no new message for this long ends the merge
+MERGE_IDLE_SEC = MERGE_DEBOUNCE_SEC
 MERGE_LOG_PREFIX    = "[merge]"
 SUPPORTED_EXTENSIONS = {
     ".3g2",
@@ -222,6 +227,7 @@ _audience: Audience | None = None
 _preferences: UserPreferences | None = None
 _stars: StarsGate | None = None
 _star_ledger: StarsLedger | None = None
+_task_log: TaskLog | None = None
 _announce_wait: set[int] = set()
 _bonus_wait: dict[int, str] = {}
 _watermark_wait: dict[int, dict] = {}
@@ -966,10 +972,12 @@ def watermark_admin_note(lang: str | None, is_admin: bool) -> str | None:
 
 def settings_panel(preferences, user_id, preset, delivery, theme, lang, *, admin_forward, stars_enabled, is_admin, section: str = "home"):
     on = not preferences.watermark_hidden(user_id)
+    pack = preferences.get_pack(user_id)
     text = setting_text(
         preset, delivery, theme, lang,
         watermark_on=on,
         watermark_note=watermark_admin_note(lang, is_admin),
+        pack=pack,
     )
     rows = setting_buttons(
         preset, delivery, theme,
@@ -979,12 +987,17 @@ def settings_panel(preferences, user_id, preset, delivery, theme, lang, *, admin
         watermark_on=on,
         admin_watermark=is_admin,
         section=section,
+        pack=pack,
     )
     return text, rows
 
 
 def delivery_label(delivery: str, lang: str | None = None) -> str:
     return delivery_label_for(delivery, lang)
+
+
+def pack_label(pack: str, lang: str | None = None) -> str:
+    return pack_label_for(pack, lang)
 
 
 def setting_text(
@@ -995,13 +1008,14 @@ def setting_text(
     *,
     watermark_on: bool = True,
     watermark_note: str | None = None,
+    pack: str = PACK_MERGED,
 ) -> str:
     code = normalize_lang(lang)
     state = t(code, "wm.on") if watermark_on else t(code, "wm.off")
     text = (
         t(code, "setting.title") + "\n"
         + t(code, "setting.layout", preset=preset_label(preset.count, preset.cols, preset.rows, code)) + "\n"
-        + t(code, "setting.delivery", delivery=delivery_label(delivery, code)) + "\n"
+        + t(code, "setting.delivery", delivery=delivery_label(delivery, code), pack=pack_label(pack, code)) + "\n"
         + t(code, "setting.theme", theme=theme_label(theme, code)) + "\n"
         + t(code, "setting.lang", language=LANG_LABELS[code]) + "\n"
         + t(code, "setting.watermark", state=state)
@@ -1024,7 +1038,7 @@ def _settings_section(data: bytes) -> str:
         return "home"
     if raw.startswith("setting:"):
         return "layout"
-    if raw.startswith("delivery:"):
+    if raw.startswith("delivery:") or raw.startswith("packmode:"):
         return "delivery"
     if raw.startswith("theme:"):
         return "theme"
@@ -1047,6 +1061,7 @@ def setting_buttons(
     watermark_on: bool = True,
     admin_watermark: bool = False,
     section: str = "home",
+    pack: str = PACK_MERGED,
 ) -> list[list[Button]]:
     code = normalize_lang(lang)
     section = _settings_section(f"setnav:{section}".encode()) if section != "home" else "home"
@@ -1093,6 +1108,14 @@ def setting_buttons(
             [Button.inline(
                 ("📄 ✓ " if delivery == DELIVERY_FILE else "📄 ") + delivery_label(DELIVERY_FILE, code),
                 data=b"delivery:file",
+            )],
+            [Button.inline(
+                ("✓ " if pack == PACK_MERGED else "") + t(code, "packmode.merged"),
+                data=b"packmode:merged",
+            )],
+            [Button.inline(
+                ("✓ " if pack == PACK_SEPARATE else "") + t(code, "packmode.separate"),
+                data=b"packmode:separate",
             )],
             _settings_back(code),
         ]
@@ -1229,6 +1252,16 @@ def setting_from_callback(data: bytes) -> ThumbnailPreset | None:
         return PRESETS_BY_KEY.get((int(count), int(cols)))
     except (UnicodeDecodeError, ValueError):
         return None
+
+
+def pack_from_callback(data: bytes) -> str | None:
+    try:
+        prefix, pack = data.decode("ascii").split(":", 1)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if prefix != "packmode" or pack not in PACK_MODES:
+        return None
+    return pack
 
 
 def delivery_from_callback(data: bytes) -> str | None:
@@ -1437,6 +1470,7 @@ async def handle_command(
                 preset, delivery, theme, lang,
                 watermark_on=not preferences.watermark_hidden(user_id),
                 watermark_note=watermark_admin_note(lang, is_admin),
+                pack=preferences.get_pack(user_id),
             )
             buttons = setting_buttons(
                 preset,
@@ -1447,6 +1481,7 @@ async def handle_command(
                 lang=lang,
                 watermark_on=not preferences.watermark_hidden(user_id),
                 admin_watermark=is_admin,
+                pack=preferences.get_pack(user_id),
             )
     elif command in {"add", "del", "users"}:
         if not is_admin:
@@ -1566,7 +1601,7 @@ async def _merge_handle(
     raw = (message.raw_text or "").split()
     arg = raw[1].lower() if len(raw) > 1 else ""
 
-    # ── cancel ──
+    # ── cancel: drop what was collected ──
     if arg == "cancel":
         state = _pending_merge.pop(user_id, None)
         if state is None:
@@ -1577,7 +1612,21 @@ async def _merge_handle(
             state["task"].cancel()
         return await client.send_message(
             message.chat_id, t(lang, "merge.cancelled"), reply_to=message.id,
+            buttons=main_menu(access.is_admin(user_id), lang),
         )
+
+    # ── end: merge whatever has arrived ──
+    if arg == "end":
+        state = _pending_merge.get(user_id)
+        if state is None:
+            return await client.send_message(
+                message.chat_id, t(lang, "merge.none"), reply_to=message.id,
+                buttons=main_menu(access.is_admin(user_id), lang),
+            )
+        if state["task"] and not state["task"].done():
+            state["task"].cancel()
+        await _merge_fire(client, state, user_id)
+        return
 
     # ── status ──
     if arg == "status":
@@ -1586,42 +1635,23 @@ async def _merge_handle(
             return await client.send_message(
                 message.chat_id, t(lang, "merge.none_now"), reply_to=message.id,
             )
-        remain = state["expected_count"] - state["received_count"]
         return await client.send_message(
             message.chat_id,
-            t(lang, "merge.status", got=state["received_count"], expected=state["expected_count"], remain=remain),
+            t(lang, "merge.progress", n=len(state["collected"])),
             reply_to=message.id,
         )
 
-    # ── set N (or default) ──
     if user_id in _pending_merge:
         return await client.send_message(
             message.chat_id,
             t(lang, "merge.busy"),
             reply_to=message.id,
+            buttons=main_menu(access.is_admin(user_id), lang),
         )
-    if arg == "":
-        n = MERGE_DEFAULT_COUNT
-    else:
-        try:
-            n = int(arg)
-        except ValueError:
-            return await client.send_message(
-                message.chat_id,
-                t(lang, "merge.usage", lo=MERGE_MIN_COUNT, hi=MERGE_MAX_COUNT),
-                reply_to=message.id,
-            )
-        if n < MERGE_MIN_COUNT or n > MERGE_MAX_COUNT:
-            return await client.send_message(
-                message.chat_id,
-                t(lang, "merge.bad_n", lo=MERGE_MIN_COUNT, hi=MERGE_MAX_COUNT),
-                reply_to=message.id,
-            )
 
     state = {
         "user_id": user_id,
         "chat_id": message.chat_id,
-        "expected_count": n,
         "collected": [],
         "task": None,
         "started_at": asyncio.get_event_loop().time(),
@@ -1629,13 +1659,14 @@ async def _merge_handle(
         "lang": lang,
     }
     _pending_merge[user_id] = state
-
     notify = await client.send_message(
         message.chat_id,
-        t(lang, "merge.armed", n=n),
+        t(lang, "merge.armed"),
         reply_to=message.id,
+        buttons=main_menu(access.is_admin(user_id), lang),
     )
     state["notify_msg_id"] = notify.id
+    _merge_schedule_debounce(state, lambda: _merge_fire(client, state, user_id))
 
 
 async def _merge_collect_media(
@@ -1654,44 +1685,35 @@ async def _merge_collect_media(
     """
     user_id = message.sender_id
     state = _pending_merge.get(user_id)
-    if not state:
-        return False  # no merge active; let the normal flow continue
+    if not state or not _is_private_message(message):
+        return False
 
-    # Identify media type from Telethon message attributes.
     kind = _merge_classify(message)
+    _merge_schedule_debounce(state, lambda: _merge_fire(client, state, user_id))
     if not kind:
-        return False  # not media; let normal flow continue (text/etc.)
-    state["collected"].append(message)
-
-    recv = len(state["collected"])
-    expected = state["expected_count"]
-    logging.info(
-        f"{MERGE_LOG_PREFIX} uid={user_id} got media {recv}/{expected} (kind={kind})"
-    )
-
-    if recv < expected:
-        # Still collecting -- restart the debounce, ask for the next one.
-        _merge_schedule_debounce(
-            state,
-            lambda: _merge_fire(client, state, user_id),
-        )
-        await client.send_message(
-            message.chat_id,
-            t(state.get("lang"), "merge.wait_next", got=recv, expected=expected, next=recv + 1),
-            reply_to=message.id,
-        )
         return True
 
-    # Got all N -- finalization debounce.
-    _merge_schedule_debounce(
-        state,
-        lambda: _merge_fire(client, state, user_id),
-    )
-    await client.send_message(
-        message.chat_id,
-        t(state.get("lang"), "merge.soon", got=recv, expected=expected),
-        reply_to=message.id,
-    )
+    if len(state["collected"]) >= MERGE_MAX_COUNT:
+        if state["task"] and not state["task"].done():
+            state["task"].cancel()
+        await _merge_fire(client, state, user_id)
+        return True
+
+    state["collected"].append(message)
+    recv = len(state["collected"])
+    logging.info(f"{MERGE_LOG_PREFIX} uid={user_id} got media {recv} (kind={kind})")
+    notify_id = state.get("notify_msg_id")
+    if notify_id:
+        with contextlib.suppress(Exception):
+            await client.edit_message(
+                message.chat_id,
+                int(notify_id),
+                t(state.get("lang"), "merge.progress", n=recv),
+            )
+    if recv >= MERGE_MAX_COUNT:
+        if state["task"] and not state["task"].done():
+            state["task"].cancel()
+        await _merge_fire(client, state, user_id)
     return True
 
 
@@ -1756,6 +1778,76 @@ def _merge_input_document(message: Any):
     return InputMediaDocument(InputDocument(doc.id, doc.access_hash, doc.file_reference))
 
 
+class _CoveredDocument:
+    """Newer inputMediaDocument that carries the original video poster.
+
+    Not a TLObject subclass on purpose: Telethon accepts any object whose
+    SUBCLASS_OF_ID marks it as InputMedia and that implements _bytes().
+    """
+
+    CONSTRUCTOR_ID = 0xA8763AB5
+    SUBCLASS_OF_ID = 0xFAF846F4
+
+    def __init__(self, document, video_cover, plain):
+        self.id = document
+        self.video_cover = video_cover
+        self.plain = plain
+
+    def _bytes(self):
+        import struct
+        flags = 8  # video_cover
+        return b"".join((
+            struct.pack("<I", self.CONSTRUCTOR_ID),
+            struct.pack("<I", flags),
+            self.id._bytes(),
+            self.video_cover._bytes(),
+        ))
+
+
+async def _upload_video_cover(client: TelegramClient, chat_id: int, message: Any):
+    """Turn the original video's poster into an InputPhoto. None if it has none."""
+    doc = _merge_raw_file(message)
+    if doc is None or not getattr(doc, "thumbs", None):
+        return None
+    tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
+    tmp.close()
+    try:
+        saved = await client.download_media(message, file=tmp.name, thumb=-1)
+        if not saved:
+            return None
+        uploaded = await client.upload_file(saved)
+        from telethon.tl.functions.messages import UploadMediaRequest
+        from telethon.tl.types import InputMediaUploadedPhoto, InputPhoto
+        result = await client(UploadMediaRequest(
+            peer=chat_id,
+            media=InputMediaUploadedPhoto(uploaded),
+        ))
+        photo = getattr(result, "photo", None)
+        if photo is None or not getattr(photo, "id", None):
+            return None
+        return InputPhoto(photo.id, photo.access_hash, photo.file_reference)
+    except Exception:
+        logging.warning("video cover upload failed", exc_info=True)
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp.name)
+
+
+async def _video_input_media(client: TelegramClient, chat_id: int, message: Any):
+    plain = _merge_input_document(message)
+    if plain is None:
+        return None
+    cover = await _upload_video_cover(client, chat_id, message)
+    if cover is None:
+        return plain
+    return _CoveredDocument(plain.id, cover, plain)
+
+
+def _without_cover(item):
+    return getattr(item, "plain", item)
+
+
 def _merge_schedule_debounce(state: dict, on_fire) -> None:
     """Cancel any previous timer, schedule a new 5-second one."""
     if state.get("task") and not state["task"].done():
@@ -1782,14 +1874,18 @@ async def _merge_fire(client: TelegramClient, state: dict, user_id: int) -> None
 
     chat_id = state["chat_id"]
     msgs = state["collected"]
-    photos = [m for m in msgs if _merge_classify(m) in {"photo", "animation"}]
-    videos = [
-        m for m in msgs
-        if _merge_classify(m) in {"video", "video_note", "file_video", "document"}
-    ]
+    if not msgs:
+        await client.send_message(chat_id, t(state.get("lang"), "merge.idle_empty"))
+        notify_id = state.get("notify_msg_id")
+        if notify_id is not None:
+            with contextlib.suppress(Exception):
+                await delete_own_message(client, chat_id, int(notify_id))
+        return
     needs_file_album = any(
         _merge_classify(m) in {"file_video", "document"} for m in msgs
     )
+    photos = [m for m in msgs if _merge_classify(m) in {"photo", "animation"}]
+    videos = [m for m in msgs if m not in photos]
 
     # Build Telethon InputMedia objects, photos first, videos last,
     # using only file_id references -- no downloads, no disk I/O.
@@ -1820,20 +1916,16 @@ async def _merge_fire(client: TelegramClient, state: dict, user_id: int) -> None
     media: list = []
     try:
         if needs_file_album:
-            media, tmp_dir = await _merge_as_documents(client, photos + videos)
+            media, tmp_dir = await _merge_as_documents(client, msgs)
         else:
             from telethon.tl.types import InputMediaPhoto, InputPhoto
             media = []
-            for m in photos:
-                if getattr(m, "photo", None) is not None:
+            for m in msgs:
+                if getattr(m, "photo", None) is not None and _merge_classify(m) == "photo":
                     ph = m.photo
                     media.append(InputMediaPhoto(InputPhoto(ph.id, ph.access_hash, ph.file_reference)))
-                else:
-                    wrapped = _merge_input_document(m)
-                    if wrapped is not None:
-                        media.append(wrapped)
-            for m in videos:
-                wrapped = _merge_input_document(m)
+                    continue
+                wrapped = await _video_input_media(client, chat_id, m)
                 if wrapped is not None:
                     media.append(wrapped)
 
@@ -1849,11 +1941,24 @@ async def _merge_fire(client: TelegramClient, state: dict, user_id: int) -> None
                 break
             batch = media[batch_start:batch_start + BATCH]
             try:
-                await client.send_file(
-                    chat_id,
-                    batch,
-                    force_document=needs_file_album,
-                )
+                try:
+                    await client.send_file(
+                        chat_id,
+                        batch,
+                        force_document=needs_file_album,
+                    )
+                except FloodWaitError:
+                    raise
+                except Exception:
+                    plain = [_without_cover(item) for item in batch]
+                    if plain == batch:
+                        raise
+                    logging.warning("%s cover send failed, retrying without poster", MERGE_LOG_PREFIX)
+                    await client.send_file(
+                        chat_id,
+                        plain,
+                        force_document=needs_file_album,
+                    )
                 sent += len(batch)
             except FloodWaitError as exc:
                 _flood.note_error(exc, FLOOD_MEDIA)
@@ -1882,7 +1987,7 @@ async def _merge_fire(client: TelegramClient, state: dict, user_id: int) -> None
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     mlang = state.get("lang")
-    summary = [t(mlang, "merge.summary", expected=state["expected_count"], photos=len(photos), videos=len(videos))]
+    summary = [t(mlang, "merge.summary", expected=len(msgs), photos=len(photos), videos=len(videos))]
     if sent:
         summary.append(t(mlang, "merge.sent", sent=sent, total=len(media)))
     if failed_indices:
@@ -2202,11 +2307,59 @@ def format_user_label(sender: Any, user_id: int | None) -> str:
     return str(user_id or "未知")
 
 
-def format_forward_notice(label: str, user_id: int | None, count: int, lang: str | None = None) -> str:
+def _quota_snapshot(access: AccessControl, user_id: int) -> dict:
+    granted = access.has_grant(user_id) or access.is_admin(user_id)
+    if granted:
+        until = None
+        expires = access.timed_expires(user_id)
+        if expires and user_id not in access.user_ids and not access.is_admin(user_id):
+            until = datetime.fromtimestamp(expires, timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+        return {"unlimited": True, "grant_until": until}
+    log = _task_log
+    if log is None:
+        return {}
+    used = log.used_today(user_id)
+    limit = log.daily_limit
+    return {
+        "unlimited": False,
+        "remaining": max(int(limit) - int(used), 0),
+        "limit": limit,
+        "checkin": log.checkin_credits(user_id),
+        "gift": log.gift_credits(user_id),
+        "sponsor": log.sponsor_credits(user_id),
+        "checked_in": log.checked_in_on(user_id),
+    }
+
+
+def format_forward_notice(
+    label: str,
+    user_id: int | None,
+    count: int,
+    lang: str | None = None,
+    quota: dict | None = None,
+) -> str:
     safe = html.escape(label or str(user_id or t(lang, "unknown_id")), quote=True)
+    lines = [t(lang, "forward.title"), ""]
     if user_id:
-        return t(lang, "forward.done", label=safe, user_id=int(user_id), count=count)
-    return t(lang, "forward.done_plain", label=safe, count=count)
+        lines.append(t(lang, "forward.user", label=safe, user_id=int(user_id)))
+    else:
+        lines.append(t(lang, "forward.user_plain", label=safe))
+    lines.append(t(lang, "forward.count", count=count))
+    lines.append("")
+    lines.append(t(lang, "forward.quota"))
+    if not quota:
+        lines.append(t(lang, "forward.quota_unknown"))
+    elif quota.get("unlimited"):
+        lines.append(t(lang, "info.unlimited"))
+        if quota.get("grant_until"):
+            lines.append(t(lang, "info.grant_until", date=quota["grant_until"]))
+    else:
+        status = t(lang, "info.checked") if quota.get("checked_in") else t(lang, "info.not_checked")
+        lines.append(t(lang, "info.daily", remaining=quota.get("remaining", 0), limit=quota.get("limit", 0)))
+        lines.append(t(lang, "info.checkin", balance=quota.get("checkin", 0), status=status))
+        lines.append(t(lang, "info.gift", balance=quota.get("gift", 0)))
+        lines.append(t(lang, "info.sponsor", balance=quota.get("sponsor", 0)))
+    return "\n".join(lines)
 
 
 _pending_forward: dict[int, dict] = {}
@@ -2317,7 +2470,13 @@ async def _forward_flush(client: TelegramClient, access: AccessControl, user_id:
         if _flood.remaining(FLOOD_MEDIA) > 0:
             deferred = True
             break
-        notice = format_forward_notice(label, user_id, count, user_lang(admin_id))
+        notice = format_forward_notice(
+            label,
+            user_id,
+            count,
+            user_lang(admin_id),
+            quota=_quota_snapshot(access, user_id) if user_id else None,
+        )
         try:
             await client.send_message(admin_id, notice, parse_mode="html")
         except FloodWaitError as exc:
@@ -2436,6 +2595,66 @@ def _source_file_media(message: Any):
         or getattr(message, "video_note", None)
         or getattr(message, "animation", None)
     )
+
+
+async def _send_finished_album(
+    client: TelegramClient,
+    chat_id: int,
+    sheet_path: Path,
+    source_msg: Any,
+    *,
+    as_files: bool,
+    reply_to: int | None,
+    caption: str | None,
+    progress: "ProgressReporter | None" = None,
+):
+    """Send the sheet and the original as one album. No extra prompt message."""
+    source_file = _source_file_media(source_msg)
+    if source_file is None or not sheet_path:
+        return None
+
+    def _on_upload(current: int, total: int) -> None:
+        if progress is not None:
+            progress.report("pack" if as_files else "pack_media", current, total)
+
+    attempts = [True] if as_files else [False, True]
+    covered = None
+    if not as_files:
+        with contextlib.suppress(Exception):
+            covered = await _video_input_media(client, chat_id, source_msg)
+    for force_document in attempts:
+        second = source_file if force_document else (covered or source_msg)
+        if force_document:
+            second = source_file
+        try:
+            return await client.send_file(
+                chat_id,
+                [str(sheet_path), second],
+                force_document=force_document,
+                reply_to=reply_to,
+                caption=caption,
+                progress_callback=_on_upload,
+            )
+        except FloodWaitError:
+            raise
+        except Exception as exc:
+            if covered is not None and not force_document:
+                covered = None
+                try:
+                    return await client.send_file(
+                        chat_id,
+                        [str(sheet_path), source_msg],
+                        force_document=False,
+                        reply_to=reply_to,
+                        caption=caption,
+                        progress_callback=_on_upload,
+                    )
+                except FloodWaitError:
+                    raise
+                except Exception as retry_exc:
+                    logging.warning("finished album without cover failed: %s", retry_exc)
+            logging.warning("finished album failed force_document=%s: %s", force_document, exc)
+    return None
 
 
 async def _send_pack_album(
@@ -3492,6 +3711,18 @@ async def _send_saved_sheet(
         return False
 
 
+def _dropped_before_any_bytes(exc: BaseException, fetched: int, failure: BaseException | None) -> bool:
+    """A probe that never received a byte is a dropped read, not a bad file."""
+    if fetched:
+        return False
+    if isinstance(failure, (ConnectionError, TimeoutError, OSError)):
+        return True
+    if isinstance(exc, subprocess.CalledProcessError):
+        err = exc.stderr or ""
+        return "Invalid data found when processing input" in err
+    return isinstance(exc, (ConnectionError, TimeoutError, OSError))
+
+
 async def process_message(
     client: TelegramClient,
     media_server: MTProtoRangeServer,
@@ -3574,19 +3805,49 @@ async def process_message(
                 filename=Path(filename).name,
                 size=video.get("file_size"),
             )
-            await asyncio.to_thread(
-                create_contact_sheet,
-                source,
-                output,
-                count=preset.count,
-                cols=preset.cols,
-                width=settings.thumb_width,
-                timeout=settings.ffmpeg_timeout,
-                theme=THEME_BY_NAME[theme],
-                progress_callback=progress.report,
-                lang=sheet_lang,
-                watermark=sheet_watermark(access, preferences, pref_id, sheet_lang, theme),
-            )
+            for attempt in (1, 2):
+                try:
+                    await asyncio.to_thread(
+                        create_contact_sheet,
+                        source,
+                        output,
+                        count=preset.count,
+                        cols=preset.cols,
+                        width=settings.thumb_width,
+                        timeout=settings.ffmpeg_timeout,
+                        theme=THEME_BY_NAME[theme],
+                        progress_callback=progress.report,
+                        lang=sheet_lang,
+                        watermark=sheet_watermark(access, preferences, pref_id, sheet_lang, theme),
+                    )
+                    break
+                except Exception as exc:
+                    reg = media_server.registrations.get(range_key) if range_key else None
+                    fetched = reg.fetched if reg is not None else 0
+                    failure = media_server.failure(range_key) if range_key else None
+                    if attempt == 2 or not _dropped_before_any_bytes(exc, fetched, failure):
+                        raise
+                    logging.warning(
+                        "media connection dropped before any bytes, retrying file=%s",
+                        Path(filename).name,
+                    )
+                    if range_key:
+                        media_server.unregister(range_key)
+                        range_key = None
+                    range_key, file_url = media_server.register(
+                        video["media"],
+                        file_size,
+                        Path(filename).name,
+                        settings.source_fetch_budget(file_size),
+                        hard_budget=settings.source_fetch_hard_budget(file_size),
+                        budget_growth=settings.source_fetch_growth_mb * 1024 * 1024,
+                    )
+                    source = SourceInfo(
+                        url=file_url,
+                        filename=Path(filename).name,
+                        size=video.get("file_size"),
+                    )
+                    await asyncio.sleep(0.6)
             send_path = output
             caption_name = f"{source.filename}.png"
             if delivery != DELIVERY_FILE:
@@ -3620,22 +3881,36 @@ async def process_message(
                     getattr(reply_hdr, "reply_to_msg_id", None) if reply_hdr else None,
                 )
             else:
-                sent = await client.send_file(
-                    chat_id,
-                    str(send_path),
-                    caption=caption_name,
-                    force_document=delivery == DELIVERY_FILE,
-                    reply_to=message_id,
-                    parse_mode=None,
-                    progress_callback=lambda current, total: progress.report("upload", current, total),
-                )
+                want_merge = offer_pack and preferences.get_pack(pref_id) == PACK_MERGED
+                sent = None
+                if want_merge:
+                    sent = await _send_finished_album(
+                        client,
+                        chat_id,
+                        send_path,
+                        message,
+                        as_files=delivery == DELIVERY_FILE or _is_file_sent_video(message),
+                        reply_to=message_id,
+                        caption=caption_name,
+                        progress=progress,
+                    )
+                if sent is None:
+                    sent = await client.send_file(
+                        chat_id,
+                        str(send_path),
+                        caption=caption_name,
+                        force_document=delivery == DELIVERY_FILE,
+                        reply_to=message_id,
+                        parse_mode=None,
+                        progress_callback=lambda current, total: progress.report("upload", current, total),
+                    )
             if quote_msg_id:
                 await progress.dismiss()
                 for extra_id in cleanup_msg_ids or []:
                     if extra_id and int(extra_id) != progress.message_id:
                         await delete_own_message(client, chat_id, int(extra_id))
             else:
-                await progress.finish(t(sheet_lang, "done.sheet"))
+                await progress.dismiss()
             if isinstance(sent, list):
                 sent = sent[0] if sent else None
             saved_key = file_key(message)
@@ -3648,17 +3923,6 @@ async def process_message(
                     image_message_id=sent.id,
                     content_key=content_key(message),
                 )
-            if offer_pack:
-                with contextlib.suppress(Exception):
-                    await _offer_pack_forward(
-                        client,
-                        message,
-                        sent,
-                        output,
-                        queue=queue,
-                        remux_max_mb=settings.remux_max_mb,
-                        lang=sheet_lang,
-                    )
             if access is not None and forward is not None:
                 await _forward_note_success(
                     client, access, forward, message, output,
@@ -3810,13 +4074,14 @@ async def poll() -> None:
     global _watermarks
     _watermarks = WatermarkStore(Path(settings.access_file).with_name("watermark.json"))
     guest_gate = GuestGate(Path(settings.access_file).with_name("guest.json"))
-    global _stars, _star_ledger
+    global _stars, _star_ledger, _task_log
     _stars = StarsGate(Path(settings.access_file).with_name("stars_gate.json"))
     _star_ledger = StarsLedger(Path(settings.access_file).with_name("stars_payments.json"))
     task_log = TaskLog(
         Path(settings.access_file).with_name("task_log.json"),
         daily_limit=settings.guest_daily_limit,
     )
+    _task_log = task_log
     global _audience
     _audience = Audience(Path(settings.access_file).with_name("audience.json"))
     known = set(_audience.ids())
@@ -4246,7 +4511,7 @@ async def poll() -> None:
             buttons=main_menu(is_admin, chosen),
         )
 
-    @mt_client.on(events.CallbackQuery(pattern=b"^(setting|delivery|theme|fwdgate|lang|stargate|wm|wmtext|setnav):"))
+    @mt_client.on(events.CallbackQuery(pattern=b"^(setting|delivery|theme|fwdgate|lang|stargate|wm|wmtext|setnav|packmode):"))
     async def on_setting(event: events.CallbackQuery.Event) -> None:
         user_id = event.sender_id
         lang = preferences.get_lang(user_id)
@@ -4364,6 +4629,13 @@ async def poll() -> None:
                 return
             changed = selected_theme != theme
             theme = await preferences.set_theme(user_id, selected_theme)
+        elif event.data.startswith(b"packmode:"):
+            selected_pack = pack_from_callback(event.data)
+            if selected_pack is None:
+                await event.answer(t(lang, "setting.bad_delivery"), alert=True)
+                return
+            changed = selected_pack != preferences.get_pack(user_id)
+            await preferences.set_pack(user_id, selected_pack)
         else:
             selected_delivery = delivery_from_callback(event.data)
             if selected_delivery is None:

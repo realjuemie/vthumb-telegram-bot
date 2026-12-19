@@ -56,7 +56,7 @@ class BotCommandTests(unittest.TestCase):
         ]]
         payload = inline_keyboard_payload(rows)
         styles = [item.get("style") for item in payload["inline_keyboard"][0]]
-        self.assertEqual(styles, ["primary", "success", "danger"])
+        self.assertEqual(styles, [None, None, None])
         self.assertEqual(_button_style(b"theme:potplayer", "PotPlayer"), None)
 
     def test_extracts_addressed_command(self) -> None:
@@ -256,10 +256,20 @@ class JobQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(format_user_label(None, 42), "42")
 
     def test_forward_notice_id_is_profile_link(self) -> None:
-        text = format_forward_notice("@alice", 99, 2)
+        text = format_forward_notice("@alice", 99, 2, quota={
+            "unlimited": False,
+            "remaining": 7,
+            "limit": 10,
+            "checkin": 2,
+            "gift": 1,
+            "sponsor": 0,
+            "checked_in": True,
+        })
         self.assertIn("tg://user?id=99", text)
         self.assertIn(">99</a>", text)
-        self.assertIn("完成 2 个任务", text)
+        self.assertIn("本次 2 个", text)
+        self.assertIn("每日免费保底：7/10", text)
+        self.assertIn("系统赠送：1", text)
 
     def test_merge_classifies_file_sent_video(self) -> None:
         file_info = type("F", (), {"name": "clip.mp4", "mime_type": "video/mp4", "size": 10})()

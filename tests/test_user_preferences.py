@@ -45,6 +45,17 @@ class UserPreferencesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reloaded.get_delivery(100), "file")
             self.assertEqual(reloaded.get_delivery(200), DEFAULT_DELIVERY)
 
+    async def test_pack_defaults_to_merged_and_persists(self) -> None:
+        from app.user_preferences import PACK_MERGED, PACK_SEPARATE
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "preferences.json"
+            preferences = UserPreferences(path)
+            self.assertEqual(preferences.get_pack(100), PACK_MERGED)
+            await preferences.set_pack(100, PACK_SEPARATE)
+            reloaded = UserPreferences(path)
+            self.assertEqual(reloaded.get_pack(100), PACK_SEPARATE)
+            self.assertEqual(reloaded.get_pack(200), PACK_MERGED)
+
     async def test_legacy_preference_defaults_to_media(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "preferences.json"

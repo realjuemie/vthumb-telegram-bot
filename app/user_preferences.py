@@ -31,6 +31,10 @@ DELIVERY_MEDIA = "media"
 DELIVERY_FILE = "file"
 DELIVERY_MODES = {DELIVERY_MEDIA, DELIVERY_FILE}
 DEFAULT_DELIVERY = DELIVERY_MEDIA
+PACK_MERGED = "merged"
+PACK_SEPARATE = "separate"
+PACK_MODES = {PACK_MERGED, PACK_SEPARATE}
+DEFAULT_PACK = PACK_MERGED
 THEME_POTPLAYER = "potplayer"
 THEME_BLACK_BG = "black_bg"
 THEME_WHITE_BG = "white_bg"
@@ -59,12 +63,12 @@ DEFAULT_THEME = THEME_POTPLAYER
 class UserPreferences:
     def __init__(self, path: Path) -> None:
         self.path = path
-        self.values, self.delivery_modes, self.theme_modes, self.languages, self.watermark_off = self._load()
+        self.values, self.delivery_modes, self.theme_modes, self.languages, self.watermark_off, self.pack_modes = self._load()
         self.lock = asyncio.Lock()
 
-    def _load(self) -> tuple[dict[int, ThumbnailPreset], dict[int, str], dict[int, str], dict[int, str], set[int]]:
+    def _load(self) -> tuple[dict[int, ThumbnailPreset], dict[int, str], dict[int, str], dict[int, str], set[int], dict[int, str]]:
         if not self.path.exists():
-            return {}, {}, {}, {}, set()
+            return {}, {}, {}, {}, set(), {}
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
             values: dict[int, ThumbnailPreset] = {}
@@ -72,6 +76,7 @@ class UserPreferences:
             theme_modes: dict[int, str] = {}
             languages: dict[int, str] = {}
             watermark_off: set[int] = set()
+            pack_modes: dict[int, str] = {}
             for user_id, item in payload.get("preferences", {}).items():
                 uid = int(user_id)
                 preset = PRESETS_BY_KEY.get((int(item["count"]), int(item["cols"])))
@@ -90,7 +95,10 @@ class UserPreferences:
                         languages[uid] = normalize_lang(code)
                 if item.get("watermark_off") is True:
                     watermark_off.add(uid)
-            return values, delivery_modes, theme_modes, languages, watermark_off
+                pack = item.get("pack", DEFAULT_PACK)
+                if pack in PACK_MODES:
+                    pack_modes[uid] = pack
+            return values, delivery_modes, theme_modes, languages, watermark_off, pack_modes
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             raise RuntimeError(f"Cannot read user preferences: {self.path}") from exc
 
@@ -120,10 +128,10 @@ class UserPreferences:
             return False
         if user_id in self.languages:
             return True
-        return user_id in self.values or user_id in self.delivery_modes or user_id in self.theme_modes or user_id in self.watermark_off
+        return user_id in self.values or user_id in self.delivery_modes or user_id in self.theme_modes or user_id in self.watermark_off or user_id in self.pack_modes
 
     def known_user_ids(self) -> set[int]:
-        return set(self.values) | set(self.delivery_modes) | set(self.theme_modes) | set(self.languages) | set(self.watermark_off)
+        return set(self.values) | set(self.delivery_modes) | set(self.theme_modes) | set(self.languages) | set(self.watermark_off) | set(self.pack_modes)
 
     async def set(self, user_id: int, count: int, cols: int) -> ThumbnailPreset:
         preset = PRESETS_BY_KEY.get((count, cols))
@@ -141,6 +149,19 @@ class UserPreferences:
             self.delivery_modes[user_id] = delivery
             self._save()
         return delivery
+
+    def get_pack(self, user_id: int | None) -> str:
+        if user_id is None:
+            return DEFAULT_PACK
+        return self.pack_modes.get(user_id, DEFAULT_PACK)
+
+    async def set_pack(self, user_id: int, pack: str) -> str:
+        if pack not in PACK_MODES:
+            raise ValueError("Unsupported pack mode.")
+        async with self.lock:
+            self.pack_modes[user_id] = pack
+            self._save()
+        return pack
 
     async def set_theme(self, user_id: int, theme: str) -> str:
         if theme not in THEMES:
@@ -190,7 +211,7 @@ class UserPreferences:
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        user_ids = sorted(set(self.values) | set(self.delivery_modes) | set(self.theme_modes) | set(self.languages) | set(self.watermark_off))
+        user_ids = sorted(set(self.values) | set(self.delivery_modes) | set(self.theme_modes) | set(self.languages) | set(self.watermark_off) | set(self.pack_modes))
         payload = {"preferences": {}}
         for user_id in user_ids:
             preset = self.get(user_id)
@@ -201,6 +222,7 @@ class UserPreferences:
                 "theme": self.get_theme(user_id),
                 "lang": self.get_lang(user_id),
                 "watermark_off": user_id in self.watermark_off,
+                "pack": self.get_pack(user_id),
             }
         # Atomically write via a tempfile *owned by the current user*.
         # `self.path.with_suffix('.tmp')` would not work when the bind-

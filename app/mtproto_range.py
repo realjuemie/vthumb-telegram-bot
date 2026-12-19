@@ -25,6 +25,14 @@ class FetchBudgetExceeded(RuntimeError):
         )
 
 
+CHUNK_READ_ATTEMPTS = 3
+CHUNK_RETRY_PAUSE = 0.35
+
+
+def _transient_read_error(exc: BaseException) -> bool:
+    return isinstance(exc, (ConnectionError, TimeoutError, OSError))
+
+
 class InvalidRange(ValueError):
     pass
 
@@ -221,6 +229,15 @@ class MTProtoRangeServer:
         except FetchBudgetExceeded as exc:
             registration.failure = exc
             raise
+        except Exception as exc:
+            if not _transient_read_error(exc):
+                raise
+            registration.failure = exc
+            logging.warning(
+                "media connection dropped before the file could be read (%s)",
+                type(exc).__name__,
+            )
+            return web.Response(status=503, text="connection dropped")
         header_end = registration.header_end
         if layout is not None:
             header_end = max(header_end, layout.prefix_end + layout.moov_size)
@@ -256,8 +273,8 @@ class MTProtoRangeServer:
                     else:
                         await self._write_span(response, key, registration, offset, length)
             await response.write_eof()
-        except ConnectionError:
-            pass
+        except ConnectionError as exc:
+            registration.failure = exc
         except Exception as exc:
             registration.failure = exc
             logging.warning("MTProto range request stopped (%s)", type(exc).__name__)
@@ -275,6 +292,8 @@ class MTProtoRangeServer:
             except FetchBudgetExceeded:
                 raise
             except Exception as exc:
+                if _transient_read_error(exc):
+                    raise
                 logging.warning("MP4 index scan failed (%s)", type(exc).__name__)
                 registration.layout = None
             registration.layout_checked = True
@@ -362,6 +381,35 @@ class MTProtoRangeServer:
             if cursor <= chunk_start:
                 break
 
+    async def _pull_chunk(self, registration: MediaRegistration, offset: int) -> bytes:
+        iterator = self.client.iter_download(
+            registration.media,
+            offset=offset,
+            limit=1,
+            chunk_size=self.chunk_size,
+            request_size=self.chunk_size,
+            file_size=registration.size,
+        )
+        chunk = b""
+        async for item in iterator:
+            chunk = bytes(item)
+            break
+        if not chunk:
+            raise ConnectionError("Telegram returned an empty media chunk.")
+        return chunk
+
+    async def _reconnect(self) -> None:
+        connect = getattr(self.client, "connect", None)
+        if connect is None:
+            return
+        is_connected = getattr(self.client, "is_connected", None)
+        try:
+            if callable(is_connected) and is_connected():
+                return
+            await connect()
+        except Exception as exc:
+            logging.warning("media reconnect failed (%s)", type(exc).__name__)
+
     async def _get_chunk(
         self,
         key: str,
@@ -393,20 +441,32 @@ class MTProtoRangeServer:
                 async with self.budget_lock:
                     self._ensure_budget(registration, expected)
 
-                iterator = self.client.iter_download(
-                    registration.media,
-                    offset=offset,
-                    limit=1,
-                    chunk_size=self.chunk_size,
-                    request_size=self.chunk_size,
-                    file_size=registration.size,
-                )
                 chunk = b""
-                async for item in iterator:
-                    chunk = bytes(item)
-                    break
-                if not chunk:
-                    raise RuntimeError("Telegram returned an empty media chunk.")
+                last_error: BaseException | None = None
+                for attempt in range(1, CHUNK_READ_ATTEMPTS + 1):
+                    try:
+                        chunk = await self._pull_chunk(registration, offset)
+                        last_error = None
+                        break
+                    except FetchBudgetExceeded:
+                        raise
+                    except Exception as exc:
+                        if not _transient_read_error(exc):
+                            raise
+                        last_error = exc
+                        logging.warning(
+                            "media chunk read failed (%s) offset=%d attempt=%d/%d",
+                            type(exc).__name__,
+                            offset,
+                            attempt,
+                            CHUNK_READ_ATTEMPTS,
+                        )
+                        if attempt >= CHUNK_READ_ATTEMPTS:
+                            raise
+                    await self._reconnect()
+                    await asyncio.sleep(CHUNK_RETRY_PAUSE * attempt)
+                if last_error is not None:
+                    raise last_error
 
                 async with self.budget_lock:
                     registration.fetched += len(chunk)

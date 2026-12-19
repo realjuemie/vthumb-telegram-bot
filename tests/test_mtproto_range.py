@@ -145,6 +145,62 @@ class ChunkCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(cache_dir)
         self.assertFalse(cache_dir.exists())
 
+    async def test_a_dropped_connection_is_retried(self) -> None:
+        from app import mtproto_range
+
+        class DropOnce(FakeTelegramClient):
+            def iter_download(self, _media, *, offset, chunk_size, file_size, **_kwargs):
+                self.calls += 1
+                failed = self.calls == 1
+
+                async def chunks():
+                    if failed:
+                        raise ConnectionError("dropped")
+                    yield bytes([offset // chunk_size]) * min(chunk_size, file_size - offset)
+
+                return chunks()
+
+        previous = mtproto_range.CHUNK_RETRY_PAUSE
+        mtproto_range.CHUNK_RETRY_PAUSE = 0.0
+        try:
+            client = DropOnce()
+            server = MTProtoRangeServer(client, chunk_size=8, cache_bytes=16)
+            registration = MediaRegistration(object(), 24, "test.mp4", budget=16)
+            chunk = await server._get_chunk("source", registration, 0)
+        finally:
+            mtproto_range.CHUNK_RETRY_PAUSE = previous
+
+        self.assertEqual(chunk, bytes([0]) * 8)
+        self.assertEqual(client.calls, 2)
+        self.assertEqual(registration.fetched, 8)
+
+    async def test_a_dead_connection_does_not_stick_the_index_scan(self) -> None:
+        from app import mtproto_range
+
+        class AlwaysDown(FakeTelegramClient):
+            def iter_download(self, _media, *, offset, chunk_size, file_size, **_kwargs):
+                self.calls += 1
+
+                async def chunks():
+                    raise ConnectionError("down")
+                    yield b""
+
+                return chunks()
+
+        previous = mtproto_range.CHUNK_RETRY_PAUSE
+        mtproto_range.CHUNK_RETRY_PAUSE = 0.0
+        try:
+            client = AlwaysDown()
+            server = MTProtoRangeServer(client, chunk_size=8, cache_bytes=16)
+            registration = MediaRegistration(object(), 24, "test.mp4", budget=16)
+            with self.assertRaises(ConnectionError):
+                await server._ensure_layout("source", registration)
+        finally:
+            mtproto_range.CHUNK_RETRY_PAUSE = previous
+
+        self.assertFalse(registration.layout_checked)
+        self.assertEqual(client.calls, mtproto_range.CHUNK_READ_ATTEMPTS)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,8 +44,8 @@ _STRINGS: dict[str, dict[str, str]] = {
     "menu.info": {"zh": "我的信息", "en": "My info"},
     "menu.checkin": {"zh": "每日签到", "en": "Check in"},
     "menu.ad": {"zh": "看广告", "en": "Watch ad"},
-    "menu.merge": {"zh": "合并消息", "en": "Merge"},
-    "menu.merge_cancel": {"zh": "取消合并", "en": "Cancel merge"},
+    "menu.merge": {"zh": "开始合并", "en": "Start merge"},
+    "menu.merge_cancel": {"zh": "结束合并", "en": "Finish merge"},
     "menu.users": {"zh": "授权名单", "en": "Allow list"},
     "menu.announce": {"zh": "发布公告", "en": "Announce"},
     "menu.guest": {"zh": "游客开关", "en": "Guest switch"},
@@ -145,7 +145,7 @@ _STRINGS: dict[str, dict[str, str]] = {
     },
     "setting.title": {"zh": "缩略图设置", "en": "Thumbnail settings"},
     "setting.layout": {"zh": "缩略图布局：{preset}", "en": "Sheet layout: {preset}"},
-    "setting.delivery": {"zh": "发送格式：{delivery}", "en": "Send format: {delivery}"},
+    "setting.delivery": {"zh": "发送格式：{delivery} · {pack}", "en": "Send format: {delivery} · {pack}"},
     "setting.theme": {"zh": "主题设置：{theme}", "en": "Theme settings: {theme}"},
     "setting.lang": {"zh": "语言：{language}", "en": "Language: {language}"},
     "setting.watermark": {"zh": "水印：{state}", "en": "Watermark: {state}"},
@@ -175,6 +175,8 @@ _STRINGS: dict[str, dict[str, str]] = {
     "setnav.back": {"zh": "◀️ 返回", "en": "◀️ Back"},
     "delivery.file": {"zh": "文件发送（原图）", "en": "File (original)"},
     "delivery.media": {"zh": "媒体发送（TG压缩）", "en": "Media (TG compress)"},
+    "packmode.merged": {"zh": "合并发送成品", "en": "Send together"},
+    "packmode.separate": {"zh": "单独发送成品", "en": "Send separately"},
     "theme.potplayer": {"zh": "PotPlayer 风格", "en": "PotPlayer"},
     "theme.black_bg": {"zh": "黑底白字", "en": "Black background"},
     "theme.white_bg": {"zh": "白底黑字", "en": "White background"},
@@ -293,17 +295,20 @@ _STRINGS: dict[str, dict[str, str]] = {
         "en": "⏱ {got}/{expected} received, {remain} to go.\nMerges after 5 seconds of quiet.\nCancel: /merge cancel",
     },
     "merge.busy": {
-        "zh": "⚠️ 你已经有等待中的合并任务。\n先发完或发送 /merge cancel 取消。",
-        "en": "⚠️ You already have a merge waiting.\nFinish it, or send /merge cancel.",
+        "zh": "已经在接收了。发完后点「结束合并」，或再等两分钟会自动合并。",
+        "en": "Already receiving. Tap Finish merge, or wait two minutes.",
     },
-    "merge.usage": {
-        "zh": "✗ 用法: /merge [N | cancel | status]\n  N 范围: {lo}-{hi}。",
-        "en": "✗ Usage: /merge [N | cancel | status]\n  N is {lo}-{hi}.",
-    },
-    "merge.bad_n": {"zh": "✗ N 必须是 {lo}-{hi} 之间的整数。", "en": "✗ N must be an integer from {lo} to {hi}."},
     "merge.armed": {
-        "zh": "✓ 模式开启, 等待接下来 {n} 条媒体消息。\n  支持: 图片 / 视频 / 文件视频 / 动图 / 圆视频。\n  图片会排在前, 视频排在后, 自带的说明文字会被去除。\n  5 秒静默后开始合并。\n  取消: /merge cancel",
-        "en": "✓ Waiting for the next {n} media messages.\n  Photos, videos, file-videos, GIFs, and video notes.\n  Photos first, videos last. Captions are dropped.\n  Merges after 5 seconds of quiet.\n  Cancel: /merge cancel",
+        "zh": "开始接收。把要合并的图片和视频发过来。\n点「结束合并」，或两分钟没有新内容会自动合并。\n不想要了发送 /merge cancel。",
+        "en": "Receiving. Send the photos and videos to merge.\nTap Finish merge, or it merges after two minutes with nothing new.\nSend /merge cancel to drop them.",
+    },
+    "merge.progress": {
+        "zh": "已收 {n} 条。点「结束合并」，或两分钟没有新内容会自动合并。",
+        "en": "{n} received. Tap Finish merge, or it merges after two minutes with nothing new.",
+    },
+    "merge.idle_empty": {
+        "zh": "没有收到媒体，合并已结束。",
+        "en": "No media arrived, so the merge ended.",
     },
     "merge.wait_next": {"zh": "⏱ {got}/{expected}, 等待第 {next} 条...", "en": "⏱ {got}/{expected}, waiting for item {next}..."},
     "merge.soon": {"zh": "⏱ {got}/{expected}, 5 秒后开始合并...", "en": "⏱ {got}/{expected}, merging in 5 seconds..."},
@@ -402,6 +407,15 @@ _STRINGS: dict[str, dict[str, str]] = {
     "sponsor.refund_fail": {"zh": "退款没有完成，次数还在。", "en": "Refund did not finish. Your credits are unchanged."},
     "sponsor.closed_guest": {"zh": "游客功能关着，现在不能买。", "en": "Guest access is paused, so packs are off."},
     "info.closed": {"zh": "使用状态：已关闭", "en": "Access: paused"},
+    "forward.title": {"zh": "✅ 任务完成", "en": "✅ Job finished"},
+    "forward.user": {
+        "zh": "👤 {label}\n🆔 <a href=\"tg://user?id={user_id}\">{user_id}</a>",
+        "en": "👤 {label}\n🆔 <a href=\"tg://user?id={user_id}\">{user_id}</a>",
+    },
+    "forward.user_plain": {"zh": "👤 {label}", "en": "👤 {label}"},
+    "forward.count": {"zh": "📦 本次 {count} 个", "en": "📦 This batch: {count}"},
+    "forward.quota": {"zh": "💳 当前额度", "en": "💳 Credits now"},
+    "forward.quota_unknown": {"zh": "额度暂不可用", "en": "Credits unavailable"},
     "forward.done": {"zh": "用户 {label} (<a href=\"tg://user?id={user_id}\">{user_id}</a>) 完成 {count} 个任务", "en": "User {label} (<a href=\"tg://user?id={user_id}\">{user_id}</a>) finished {count} jobs"},
     "forward.done_plain": {"zh": "用户 {label} 完成 {count} 个任务", "en": "User {label} finished {count} jobs"},
     "pack.file": {
@@ -524,7 +538,7 @@ MENU_COMMANDS = {
     "checkin": "/checkin",
     "ad": "/ad",
     "merge": "/merge",
-    "merge_cancel": "/merge cancel",
+    "merge_cancel": "/merge end",
     "users": "/users",
     "announce": "/announce",
     "guest": "/guest toggle",
@@ -575,6 +589,10 @@ def menu_actions() -> dict[str, str]:
     for key, command in MENU_COMMANDS.items():
         for lang in LANGS:
             actions[menu_label(key, lang)] = command
+    actions["合并消息"] = "/merge"
+    actions["Merge"] = "/merge"
+    actions["取消合并"] = "/merge cancel"
+    actions["Cancel merge"] = "/merge cancel"
     return actions
 
 
@@ -605,6 +623,12 @@ def delivery_label(delivery: str, lang: str | None) -> str:
     if delivery == "file":
         return t(lang, "delivery.file")
     return t(lang, "delivery.media")
+
+
+def pack_label(pack: str, lang: str | None) -> str:
+    if pack == "separate":
+        return t(lang, "packmode.separate")
+    return t(lang, "packmode.merged")
 
 
 def preset_label(count: int, cols: int, rows: int, lang: str | None) -> str:
