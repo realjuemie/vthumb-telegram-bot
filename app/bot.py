@@ -22,7 +22,7 @@ from telethon.sessions import SQLiteSession
 
 from .access_control import AccessControl, GroupAccess
 from .adsgram import consume_claims, fetch_ad, numeric_block_id
-from .announce import Audience, announce_body, private_sender_id
+from .announce import Audience, announce_from_message, private_sender_id
 from .delivery_store import AnnounceLedger, ForwardStore
 from .flood_gate import EDIT as FLOOD_EDIT
 from .flood_gate import MEDIA as FLOOD_MEDIA
@@ -326,18 +326,32 @@ async def _credit_star_payment(client, message, task_log: TaskLog, access: Acces
     )
 
 
-async def _show_announce_preview(client: TelegramClient, admin_id: int, chat_id: int, text: str, reply_to: int) -> None:
+async def _show_announce_preview(
+    client: TelegramClient,
+    admin_id: int,
+    chat_id: int,
+    text: str,
+    reply_to: int,
+    entities: list | None = None,
+) -> None:
     if len(text) > 4000:
         await client.send_message(chat_id, "公告太长，请控制在 4000 字以内。", reply_to=reply_to)
         return
     token = secrets.token_hex(4)
-    _announce_drafts[token] = {"admin_id": admin_id, "chat_id": chat_id, "text": text}
+    formatting = list(entities or [])
+    _announce_drafts[token] = {
+        "admin_id": admin_id,
+        "chat_id": chat_id,
+        "text": text,
+        "entities": formatting,
+    }
     _announce_wait.discard(admin_id)
     try:
         await client.send_message(
             chat_id,
-            "公告预览，确认后才会发给用户。\n\n" + text,
-            parse_mode="md",
+            text,
+            formatting_entities=formatting or None,
+            parse_mode=None if formatting else "md",
             link_preview=False,
             buttons=[[
                 Button.inline("确认发布", f"ann:y:{token}".encode()),
@@ -349,13 +363,13 @@ async def _show_announce_preview(client: TelegramClient, admin_id: int, chat_id:
         _announce_drafts.pop(token, None)
         await client.send_message(
             chat_id,
-            f"Markdown 无法预览，请修改后再发。\n{type(exc).__name__}: {exc}",
+            f"这条公告的格式无法预览，请修改后再发。\n{type(exc).__name__}: {exc}",
             reply_to=reply_to,
         )
 
 
 async def _begin_announce(client: TelegramClient, message: Any) -> None:
-    body = announce_body(message.raw_text)
+    body, entities = announce_from_message(message)
     if not body:
         if message.sender_id:
             _announce_wait.add(message.sender_id)
@@ -366,7 +380,9 @@ async def _begin_announce(client: TelegramClient, message: Any) -> None:
             buttons=_reply_menu(message, True),
         )
         return
-    await _show_announce_preview(client, message.sender_id, message.chat_id, body, message.id)
+    await _show_announce_preview(
+        client, message.sender_id, message.chat_id, body, message.id, entities,
+    )
 
 
 def _quote_ids(command: Any) -> tuple[int | None, int | None]:
@@ -436,8 +452,29 @@ async def _send_file_quoting(
     return client._get_response_message(request, await client(request), peer)
 
 
-def _is_group_message(message: Any) -> bool:
-    return bool(getattr(message, "is_group", False))
+async def _message_is_group(message: Any) -> bool:
+    """True for a basic group or a supergroup.
+
+    A brand-new supergroup is a channel peer. Telethon's ``is_group`` stays
+    None until it has learned the chat is not a broadcast channel, so the
+    first /group in that chat used to be ignored.
+    """
+    flag = getattr(message, "is_group", None)
+    if flag is True:
+        return True
+    if flag is False:
+        return False
+    get_chat = getattr(message, "get_chat", None)
+    if not callable(get_chat):
+        return False
+    try:
+        chat = await get_chat()
+    except Exception:
+        logging.warning("could not tell whether the chat is a group", exc_info=True)
+        return False
+    if getattr(chat, "megagroup", False):
+        return True
+    return type(chat).__name__ in {"Chat", "ChatForbidden"}
 
 
 def _is_private_message(message: Any) -> bool:
@@ -701,7 +738,7 @@ async def _handle_group_command(
     if not access.is_admin(message.sender_id):
         await client.send_message(message.chat_id, "此命令仅限管理员使用。", reply_to=message.id)
         return
-    if not _is_group_message(message):
+    if not await _message_is_group(message):
         await client.send_message(message.chat_id, "请在要授权的群里发送 /group。", reply_to=message.id)
         return
     if groups is None:
@@ -730,7 +767,7 @@ async def _handle_thumb_command(
     enqueue,
     preferences: UserPreferences | None = None,
 ) -> None:
-    if not _is_group_message(message):
+    if not await _message_is_group(message):
         await client.send_message(message.chat_id, "请在已授权的群里回复视频，再发送 /thumb。", reply_to=message.id)
         return
     if groups is None or not groups.is_authorized(message.chat_id):
@@ -794,7 +831,7 @@ async def _handle_group_mention(
     settings: Settings,
 ) -> bool:
     """Reply-to-video plus @bot starts a sheet. Quota is the mention sender's."""
-    if not _is_group_message(message):
+    if not await _message_is_group(message):
         return False
     username = await _bot_username(client)
     if not mentions_bot(message, username):
@@ -888,6 +925,7 @@ async def _publish_announce(
     text: str,
     recipients: list[int],
     audience: Audience | None = None,
+    entities: list | None = None,
 ) -> "AnnounceResult":
     # Telegram shares one send deadline across SendMessage and SendMedia, so a
     # blocked account drops every recipient. Trying anyway only extends it.
@@ -896,9 +934,16 @@ async def _publish_announce(
         return AnnounceResult(0, 0, len(recipients), wait)
     sent = 0
     failed = 0
+    formatting = list(entities or [])
     for index, user_id in enumerate(recipients):
         try:
-            await client.send_message(user_id, text, parse_mode="md", link_preview=False)
+            await client.send_message(
+                user_id,
+                text,
+                formatting_entities=formatting or None,
+                parse_mode=None if formatting else "md",
+                link_preview=False,
+            )
             sent += 1
             if _announce_ledger is not None:
                 _announce_ledger.mark(text, user_id)
@@ -1355,7 +1400,7 @@ async def handle_command(
     command = command_name(message.raw_text)
     if command is None:
         return False
-    if _is_group_message(message):
+    if await _message_is_group(message):
         mention = command_mention(message.raw_text)
         if mention and mention != await _bot_username(client):
             return True
@@ -1414,11 +1459,11 @@ async def handle_command(
             )
             if settings.ads_live and SHOW_AD_BUTTON:
                 text += t(lang, "help.10")
-            if not _is_group_message(message):
+            if not await _message_is_group(message):
                 text += t(lang, "help.buttons")
             if is_admin:
                 text += t(lang, "help.admin")
-                if not _is_group_message(message):
+                if not await _message_is_group(message):
                     text += t(lang, "help.admin_buttons")
             if not access.has_grant(user_id):
                 text += t(lang, "help.guest", limit=settings.guest_daily_limit)
@@ -1469,7 +1514,7 @@ async def handle_command(
                 gained, total = result
                 text = t(lang, "checkin.ok", gained=gained, total=total, limit=settings.guest_daily_limit)
     elif command == "ad":
-        if _is_group_message(message):
+        if await _message_is_group(message):
             return True
         if not SHOW_AD_BUTTON or not settings.ads_enabled:
             text = t(lang, "ad.disabled")
@@ -1602,7 +1647,7 @@ async def handle_command(
         await _handle_thumb_command(client, access, groups, task_log, message, enqueue, preferences)
         return True
     else:
-        if _is_group_message(message):
+        if await _message_is_group(message):
             return True
         text = t(lang, "unknown_command")
     if command == "setting" and buttons is not None and await show_colored_settings(
@@ -2294,7 +2339,14 @@ class BlindBoxStore:
         tmp.write_text(json.dumps({"boxes": self.boxes}, ensure_ascii=False) + "\n", encoding="utf-8")
         tmp.replace(self.path)
 
-    async def create(self, low: int, high: int, hours: int, now: float | None = None) -> tuple[str, int]:
+    async def create(
+        self,
+        low: int,
+        high: int,
+        hours: int,
+        admin_id: int = 0,
+        now: float | None = None,
+    ) -> tuple[str, int]:
         moment = time.time() if now is None else float(now)
         expires = int(moment) + int(hours) * 3600
         box_id = secrets.token_hex(4)
@@ -2303,13 +2355,15 @@ class BlindBoxStore:
             self.boxes = {
                 key: box
                 for key, box in self.boxes.items()
-                if int(box.get("expires_at") or 0) >= cutoff
+                if not box.get("reported") or int(box.get("expires_at") or 0) >= cutoff
             }
             self.boxes[box_id] = {
                 "low": int(low),
                 "high": int(high),
                 "hours": int(hours),
                 "expires_at": expires,
+                "admin_id": int(admin_id),
+                "reported": False,
                 "claims": {},
                 "expired_told": [],
             }
@@ -2337,6 +2391,97 @@ class BlindBoxStore:
             claims[key] = amount
             self._save()
             return "ok", amount
+
+    async def pending_reports(self, now: float) -> list[dict]:
+        async with self.lock:
+            due = []
+            for box_id, box in self.boxes.items():
+                if not isinstance(box, dict) or box.get("reported"):
+                    continue
+                expires = int(box.get("expires_at") or 0)
+                if int(now) < expires:
+                    continue
+                claims = box.get("claims") or {}
+                due.append({
+                    "id": box_id,
+                    "admin_id": int(box.get("admin_id") or 0),
+                    "low": int(box.get("low") or 0),
+                    "high": int(box.get("high") or 0),
+                    "until": format_box_until(expires),
+                    "people": len(claims),
+                    "total": sum(int(amount) for amount in claims.values()),
+                })
+            return due
+
+    async def mark_reported(self, box_id: str) -> None:
+        async with self.lock:
+            box = self.boxes.get(box_id)
+            if not isinstance(box, dict):
+                return
+            box["reported"] = True
+            self._save()
+
+    async def seconds_until_due(self, now: float) -> float:
+        async with self.lock:
+            soon: int | None = None
+            for box in self.boxes.values():
+                if not isinstance(box, dict) or box.get("reported"):
+                    continue
+                expires = int(box.get("expires_at") or 0)
+                if soon is None or expires < soon:
+                    soon = expires
+            if soon is None:
+                return 3600.0
+            return max(1.0, min(3600.0, soon - now))
+
+
+async def _blind_box_report_loop(client: TelegramClient, preferences: UserPreferences) -> None:
+    """After a box expires, tell the admin who sent it how it went. Once."""
+    while True:
+        store = _blind_boxes
+        if store is None:
+            await asyncio.sleep(30)
+            continue
+        now = time.time()
+        try:
+            due = await store.pending_reports(now)
+        except Exception:
+            logging.exception("blind box report scan failed")
+            await asyncio.sleep(30)
+            continue
+        for item in due:
+            admin_id = int(item["admin_id"])
+            if admin_id <= 0:
+                await store.mark_reported(item["id"])
+                continue
+            lang = preferences.get_lang(admin_id)
+            text = t(
+                lang,
+                "bonus.box_report",
+                people=item["people"],
+                total=item["total"],
+                low=item["low"],
+                high=item["high"],
+                until=item["until"],
+            )
+            try:
+                await client.send_message(admin_id, text, link_preview=False)
+            except FloodWaitError as exc:
+                if _flood is not None:
+                    _flood.note_error(exc, FLOOD_MEDIA)
+                await asyncio.sleep(max(1, int(getattr(exc, "seconds", 5) or 5)))
+                break
+            except Exception as exc:
+                logging.warning("blind box report failed for %s (%s)", admin_id, type(exc).__name__)
+                if type(exc).__name__ in {"PeerIdInvalidError", "UserIsBlockedError"}:
+                    await store.mark_reported(item["id"])
+                continue
+            await store.mark_reported(item["id"])
+        try:
+            wait = await store.seconds_until_due(time.time())
+        except Exception:
+            wait = 30.0
+        await asyncio.sleep(wait)
 
 
 def guest_switch_text(enabled: bool, known: int, lang: str | None = None) -> str:
@@ -3186,6 +3331,22 @@ async def set_bot_commands(client: TelegramClient, admin_ids: frozenset[int] | s
                 scope=types.BotCommandScopeDefault(),
                 lang_code=code,
                 commands=listed(command_pairs(catalog, ads_enabled=ads_enabled)),
+            )
+        )
+        await client(
+            functions.bots.SetBotCommandsRequest(
+                scope=types.BotCommandScopeChats(),
+                lang_code=code,
+                commands=listed(command_pairs(catalog, ads_enabled=ads_enabled)),
+            )
+        )
+        admin_in_groups = list(command_pairs(catalog, ads_enabled=ads_enabled))
+        admin_in_groups.append(("group", t(catalog, "cmd.group")))
+        await client(
+            functions.bots.SetBotCommandsRequest(
+                scope=types.BotCommandScopeChatAdmins(),
+                lang_code=code,
+                commands=listed(admin_in_groups),
             )
         )
     for admin_id in admin_ids:
@@ -4305,7 +4466,7 @@ async def poll() -> None:
             groups=groups, enqueue=_start_generation, guest_gate=guest_gate,
         ):
             return
-        if event.is_group:
+        if await _message_is_group(event.message):
             if await _handle_group_mention(
                 mt_client,
                 access,
@@ -4406,11 +4567,11 @@ async def poll() -> None:
                 )
                 return
         if event.sender_id in _announce_wait:
-            edited = _announce_edit_text(event.message)
+            edited, entities = announce_from_message(event.message)
             if edited:
                 _announce_wait.discard(event.sender_id)
                 await _show_announce_preview(
-                    mt_client, event.sender_id, event.chat_id, edited, event.message.id
+                    mt_client, event.sender_id, event.chat_id, edited, event.message.id, entities,
                 )
                 return
         # /merge short-circuit: if a merge session is active for this
@@ -4494,7 +4655,7 @@ async def poll() -> None:
             hours = int(hours_text)
             low, high = int(draft["low"]), int(draft["high"])
             _bonus_wait.pop(event.sender_id, None)
-            box_id, expires = await _blind_boxes.create(low, high, hours)
+            box_id, expires = await _blind_boxes.create(low, high, hours, admin_id=event.sender_id)
             until = format_box_until(expires)
             targets = bonus_user_ids(access, task_log, preferences)
             notice, silent = await _send_blind_box_notices(
@@ -4654,6 +4815,7 @@ async def poll() -> None:
                 await event.edit(ANNOUNCE_HINT, buttons=None)
             return
         text = draft["text"]
+        entities = draft.get("entities") or []
         publisher = draft["admin_id"]
         _announce_drafts.pop(token, None)
         recipients = [
@@ -4665,7 +4827,7 @@ async def poll() -> None:
         await event.answer("开始发布")
         with contextlib.suppress(Exception):
             await event.edit(f"正在发布公告… 共 {len(recipients)} 人", buttons=None)
-        result = await _publish_announce(mt_client, text, recipients, _audience)
+        result = await _publish_announce(mt_client, text, recipients, _audience, entities)
         if result.wait:
             if result.sent:
                 summary = (
@@ -4954,6 +5116,8 @@ async def poll() -> None:
         _ads_enabled = SHOW_AD_BUTTON
         claim_task = asyncio.create_task(_claim_loop(mt_client, settings, task_log, access))
         tasks.add(claim_task)
+        report_task = asyncio.create_task(_blind_box_report_loop(mt_client, preferences))
+        tasks.add(report_task)
         await media_server.start()
         logging.info(
             "vthumb Telegram bot started with MTProto range reading. upload_part_size_kb=%s tcp_keepalive=on",

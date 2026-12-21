@@ -182,6 +182,12 @@ class BotCommandTests(unittest.TestCase):
                 self.assertEqual((await store.claim("missing", 1, now=1))[0], "missing")
                 reloaded = BlindBoxStore(path)
                 self.assertEqual(await reloaded.claim(box_id, 9, now=1_700_000_300), ("again", 3))
+                self.assertEqual(await store.pending_reports(expires - 1), [])
+                due = await store.pending_reports(expires)
+                self.assertEqual(due[0]["people"], 1)
+                self.assertEqual(due[0]["total"], 3)
+                await store.mark_reported(box_id)
+                self.assertEqual(await store.pending_reports(expires + 5), [])
 
         asyncio.run(check())
         notice = t("zh", "bonus.box_notice", hours=48, until="2026-12-21 18:00")
@@ -192,6 +198,31 @@ class BotCommandTests(unittest.TestCase):
         self.assertIn("2026-12-21 18:00", notice)
         self.assertIn("3", t("en", "bonus.box_opened", amount=3))
         self.assertIn("expired", t("en", "bonus.box_expired").lower())
+
+    def test_a_new_supergroup_is_still_a_group(self) -> None:
+        from app.bot import _message_is_group
+
+        class Supergroup:
+            is_group = None
+
+            async def get_chat(self):
+                return type("Chat", (), {"megagroup": True})()
+
+        class Channel:
+            is_group = None
+
+            async def get_chat(self):
+                return type("Channel", (), {"megagroup": False})()
+
+        class Basic:
+            is_group = True
+
+        asyncio.run(self._check_groups(Supergroup, Channel, Basic, _message_is_group))
+
+    async def _check_groups(self, Supergroup, Channel, Basic, _message_is_group) -> None:
+        self.assertTrue(await _message_is_group(Supergroup()))
+        self.assertTrue(await _message_is_group(Basic()))
+        self.assertFalse(await _message_is_group(Channel()))
 
     def test_extracts_add_user_id(self) -> None:
         self.assertEqual(command_user_id("/add 123456789"), 123456789)

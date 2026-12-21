@@ -281,6 +281,10 @@ _STRINGS: dict[str, dict[str, str]] = {
         "zh": "⌛ 盲盒已过期\n\n这次过了有效期。\n打不开了。",
         "en": "⌛ This box has expired\n\nThe time ran out.\nIt can't be opened.",
     },
+    "bonus.box_report": {
+        "zh": "🎁 盲盒已结束\n\n范围 {low} 到 {high} 次\n截止 {until}\n\n有 {people} 人打开。\n一共领取了 {total} 次。",
+        "en": "🎁 Mystery box ended\n\nRange {low} to {high}\nUntil {until}\n\n{people} people opened it.\nThey claimed {total} credits.",
+    },
     "bonus.box_again": {"zh": "你已经开过这个盲盒了。", "en": "You already opened this box."},
     "bonus.box_expired_again": {"zh": "这个盲盒已经过期了。", "en": "This box has already expired."},
     "bonus.box_missing": {"zh": "这个盲盒不存在。", "en": "This box is gone."},

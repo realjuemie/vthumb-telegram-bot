@@ -1,6 +1,7 @@
-"""Admin announcements: draft, markdown preview, then publish."""
+"""Admin announcements: draft, native formatting, then publish."""
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 
@@ -16,12 +17,72 @@ def private_sender_id(is_private: bool, sender_id: int | None) -> int | None:
     return value if value > 0 else None
 
 
+def utf16_len(text: str) -> int:
+    """Telegram entity offsets count UTF-16 code units, not Python characters."""
+    return len(text.encode("utf-16-le")) // 2
+
+
 def announce_body(raw: str | None) -> str:
     text = raw or ""
     parts = text.split(None, 1)
     if len(parts) < 2:
         return ""
     return parts[1].strip()
+
+
+def slice_entities(raw: str, entities, start: int, end: int) -> list:
+    """Keep entities that overlap raw[start:end], shifted to the start of that slice."""
+    if not entities or start >= end:
+        return []
+    base = utf16_len(raw[:start])
+    limit = utf16_len(raw[:end])
+    kept = []
+    for entity in entities:
+        offset = int(getattr(entity, "offset", 0) or 0)
+        length = int(getattr(entity, "length", 0) or 0)
+        ent_end = offset + length
+        if ent_end <= base or offset >= limit or length <= 0:
+            continue
+        new_off = max(offset, base) - base
+        new_end = min(ent_end, limit) - base
+        if new_end <= new_off:
+            continue
+        copied = copy.copy(entity)
+        copied.offset = new_off
+        copied.length = new_end - new_off
+        kept.append(copied)
+    return kept
+
+
+def announce_from_message(message) -> tuple[str, list]:
+    """Announcement text plus the admin's own Telegram formatting.
+
+    Bold, italic, quote, link and the other buttons in the Telegram editor
+    arrive as entities, not as markdown characters. Dropping them is why a
+    quote bar disappears on republish.
+    """
+    raw = getattr(message, "raw_text", None) or getattr(message, "message", None) or ""
+    entities = list(getattr(message, "entities", None) or [])
+    stripped = raw.lstrip()
+    parts = stripped.split(None, 1)
+    command = parts[0].split("@", 1)[0].lower() if parts else ""
+    if command.startswith("/") and command in {"/announce"}:
+        if len(parts) < 2:
+            return "", []
+        token_at = raw.find(parts[0])
+        after = token_at + len(parts[0])
+        while after < len(raw) and raw[after].isspace():
+            after += 1
+        end = len(raw.rstrip())
+        if after >= end:
+            return "", []
+        return raw[after:end], slice_entities(raw, entities, after, end)
+    body = raw.strip()
+    if not body:
+        return "", []
+    start = len(raw) - len(raw.lstrip())
+    end = start + len(body)
+    return body, slice_entities(raw, entities, start, end)
 
 
 def collect_recipients(*groups) -> list[int]:
