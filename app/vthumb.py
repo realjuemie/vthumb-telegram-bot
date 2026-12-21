@@ -184,7 +184,7 @@ def ffmpeg_frame_args(url: str, output: Path, *, input_ss: float, output_ss: flo
             "-frames:v",
             "1",
             "-vf",
-            "scale=1280:-2",
+            "scale=iw*sar:ih,setsar=1,scale=1280:-2",
             "-q:v",
             "2",
             # Relax ffmpeg's strict-spec check so non-standard inputs that
@@ -313,6 +313,45 @@ def extract_frame_sequence(
     return trim_trailing_duplicates(frames, times)
 
 
+def _ratio_pair(value: str | None) -> tuple[float, float] | None:
+    if not value or ":" not in value:
+        return None
+    num, den = value.split(":", 1)
+    try:
+        left, right = float(num), float(den)
+    except ValueError:
+        return None
+    if left <= 0 or right <= 0:
+        return None
+    return left, right
+
+
+def display_dimensions(video: dict) -> tuple[int, int]:
+    """Size the sheet cell the way a player shows the video.
+
+    Coded width and height ignore non-square pixels. A file can be stored as a
+    square and still play portrait because sample_aspect_ratio stretches it.
+    Rotation is applied after that stretch, matching ffmpeg's autorotate.
+    """
+    width = int(video.get("width") or 0)
+    height = int(video.get("height") or 0)
+    if width <= 0 or height <= 0:
+        return width, height
+    sar = _ratio_pair(video.get("sample_aspect_ratio"))
+    dar = _ratio_pair(video.get("display_aspect_ratio"))
+    if sar and abs(sar[0] / sar[1] - 1) > 0.01:
+        width = max(2, int(round(width * sar[0] / sar[1])))
+    elif dar:
+        coded = width / height
+        target = dar[0] / dar[1]
+        if target > 0 and abs(coded - target) / target > 0.02:
+            width = max(2, int(round(height * target)))
+    rotation = _read_rotation(video)
+    if rotation in (90, 270):
+        width, height = height, width
+    return width, height
+
+
 def get_media_info(url: str, timeout: int) -> MediaInfo:
     result = run_process(
         [
@@ -340,11 +379,7 @@ def get_media_info(url: str, timeout: int) -> MediaInfo:
     if not video:
         raise RuntimeError("No video stream found.")
 
-    rotation = _read_rotation(video)
-    display_width = int(video.get("width") or 0)
-    display_height = int(video.get("height") or 0)
-    if rotation in (90, 270):
-        display_width, display_height = display_height, display_width
+    display_width, display_height = display_dimensions(video)
 
     duration = _probe_duration(info.get("format") or {}, video)
     if duration <= 0:

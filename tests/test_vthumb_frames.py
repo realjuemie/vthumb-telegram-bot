@@ -44,6 +44,46 @@ class FrameArgsTests(unittest.TestCase):
         self.assertIn("-strict", args)
         self.assertIn("-1", args)
         self.assertIn("-an", args)
+        self.assertIn("scale=iw*sar:ih,setsar=1,scale=1280:-2", args)
+
+    def test_square_storage_with_portrait_sar_stays_tall(self) -> None:
+        from app.vthumb import display_dimensions
+
+        width, height = display_dimensions(
+            {"width": 1080, "height": 1080, "sample_aspect_ratio": "9:16"}
+        )
+        self.assertLess(width, height)
+        self.assertEqual((width, height), (608, 1080))
+
+    def test_rotation_still_swaps_after_square_pixels(self) -> None:
+        from app.vthumb import display_dimensions
+
+        self.assertEqual(
+            display_dimensions(
+                {
+                    "width": 1920,
+                    "height": 1080,
+                    "sample_aspect_ratio": "1:1",
+                    "side_data_list": [{"rotation": -90}],
+                }
+            ),
+            (1080, 1920),
+        )
+
+    def test_dar_overrides_a_lying_square_sar(self) -> None:
+        from app.vthumb import display_dimensions
+
+        self.assertEqual(
+            display_dimensions(
+                {
+                    "width": 1080,
+                    "height": 1080,
+                    "sample_aspect_ratio": "1:1",
+                    "display_aspect_ratio": "9:16",
+                }
+            ),
+            (608, 1080),
+        )
 
     def test_sample_time_first_frame_is_early(self) -> None:
         first = sample_time(170.0, 1, 16)

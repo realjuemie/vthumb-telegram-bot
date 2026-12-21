@@ -27,6 +27,7 @@ from .delivery_store import AnnounceLedger, ForwardStore
 from .flood_gate import EDIT as FLOOD_EDIT
 from .flood_gate import MEDIA as FLOOD_MEDIA
 from .flood_gate import FloodGate, describe_wait, resume_clock
+from .fleet import Fleet, serve_fleet
 from .mtproto_range import FetchBudgetExceeded, MTProtoRangeServer
 from .remux import evaluate_copy_remux, probe_streams, remux_copy_mp4
 from .settings import Settings
@@ -228,6 +229,7 @@ _preferences: UserPreferences | None = None
 _stars: StarsGate | None = None
 _star_ledger: StarsLedger | None = None
 _task_log: TaskLog | None = None
+_fleet: "Fleet | None" = None
 _announce_wait: set[int] = set()
 _bonus_wait: dict[int, Any] = {}
 _blind_boxes: Any = None
@@ -246,7 +248,7 @@ def stars_open() -> bool:
     return _stars is not None and _stars.enabled
 
 
-def pack_label(pack_id: str, lang: str | None) -> str:
+def sponsor_pack_label(pack_id: str, lang: str | None) -> str:
     pack = PACKS[pack_id]
     if int(pack.get("days") or 0) > 0:
         return t(lang, "sponsor.grant_pack", stars=pack["stars"], days=pack["days"])
@@ -258,7 +260,7 @@ def sponsor_pack_buttons(lang: str | None):
     for pack_id in PACKS:
         rows.append([
             Button.inline(
-                pack_label(pack_id, lang),
+                sponsor_pack_label(pack_id, lang),
                 data=f"star:{pack_id}".encode("ascii"),
             )
         ])
@@ -1546,6 +1548,8 @@ async def handle_command(
                 waiting=queue.waiting if queue else 0,
                 concurrency=queue.concurrency if queue else settings.max_concurrent_jobs,
             )
+            if is_admin and _fleet is not None:
+                text += "\n" + "\n".join(await _fleet.status_lines(bool(queue and queue.running)))
     elif command == "setting":
         if not is_allowed:
             text = permission_message(user_id, lang)
@@ -1631,6 +1635,25 @@ async def handle_command(
         else:
             await _merge_handle(client, settings, access, preferences, message)
             return True
+    elif command == "node":
+        if not is_admin:
+            text = t(lang, "admin.only")
+        elif not _is_private_message(message):
+            text = t(lang, "node.private")
+        else:
+            script = await asyncio.to_thread(build_node_script)
+            if not script:
+                text = t(lang, "node.unavailable")
+            else:
+                await client.send_message(message.chat_id, t(lang, "node.hint"), reply_to=message.id)
+                if len(script) > 3500:
+                    path = Path(tempfile.mkdtemp(prefix="vthumb-node-cmd-")) / "node.sh"
+                    path.write_text(script)
+                    await client.send_file(message.chat_id, str(path), reply_to=message.id)
+                    shutil.rmtree(path.parent, ignore_errors=True)
+                else:
+                    await client.send_message(message.chat_id, script, reply_to=message.id)
+                return True
     elif command == "announce":
         if not is_admin:
             text = t(lang, "admin.only")
@@ -2378,10 +2401,13 @@ class BlindBoxStore:
                 return "missing", None
             key = str(int(user_id))
             claims = box.setdefault("claims", {})
+            ended = bool(box.get("reported")) or int(moment) >= int(box.get("expires_at") or 0)
             if key in claims:
+                if ended:
+                    return "expired_again", None
                 return "again", int(claims[key])
             told = box.setdefault("expired_told", [])
-            if int(moment) >= int(box.get("expires_at") or 0):
+            if ended:
                 if int(user_id) in told:
                     return "expired_again", None
                 told.append(int(user_id))
@@ -3485,7 +3511,7 @@ def _png_to_jpeg(src: Path, dst: Path) -> None:
     )
 
 
-def format_progress(stage: str, current: int, total: int, lang: str | None = None) -> str:
+def format_progress(stage: str, current: int, total: int, lang: str | None = None, node: str | None = None) -> str:
     label = t(lang, f"progress.{stage}") if f"progress.{stage}" in {
         "progress.metadata", "progress.frames", "progress.compose", "progress.prepare_upload",
         "progress.upload", "progress.pack", "progress.pack_media", "progress.remux_dl", "progress.remux",
@@ -3503,7 +3529,11 @@ def format_progress(stage: str, current: int, total: int, lang: str | None = Non
         detail = f"{_fmt_mb(current)} / {_fmt_mb(total)}"
     else:
         detail = ""
-    lines = [label, f"{bar}  {percent}%"]
+    lines = []
+    if node:
+        lines.append(t(lang, "progress.node", name=node))
+    lines.append(label)
+    lines.append(f"{bar}  {percent}%")
     if detail:
         lines.append(detail)
     return "\n".join(lines)
@@ -3521,6 +3551,100 @@ def format_queue_status(ahead: int, filename: str, lang: str | None = None) -> s
     return t(lang, "queue.joined", ahead=ahead, name=name)
 
 
+def node_label(runner: str) -> str:
+    if runner == "local":
+        return "主节点"
+    if _fleet is not None:
+        return _fleet.display_name(runner)
+    return "副节点 1"
+
+
+def build_node_script() -> str | None:
+    """One shell script an admin pastes on a new server. It dials home itself."""
+    host = os.getenv("FLEET_SSH_HOST", "").strip()
+    port = os.getenv("FLEET_SSH_PORT", "").strip()
+    token = os.getenv("FLEET_TOKEN", "").strip()
+    if not host or not port.isdigit() or not token:
+        return None
+    name = "node-" + secrets.token_hex(3)
+    folder = tempfile.mkdtemp(prefix="vthumb-node-")
+    try:
+        subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-f", str(Path(folder) / "key"), "-N", "", "-q", "-C", name],
+            check=True,
+        )
+        private = (Path(folder) / "key").read_text().strip()
+        public = (Path(folder) / "key.pub").read_text().strip()
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    auth = Path("/root/.ssh/authorized_keys")
+    auth.parent.mkdir(mode=0o700, exist_ok=True)
+    existing = auth.read_text() if auth.exists() else ""
+    if public not in existing:
+        with auth.open("a") as handle:
+            handle.write(f'restrict,port-forwarding,permitopen="127.0.0.1:8792" {public}\n')
+        auth.chmod(0o600)
+    return f"""set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq ffmpeg python3-venv python3-pip openssh-client ca-certificates curl
+mkdir -p /root/.ssh /opt/vthumb/data
+umask 077
+cat > /root/.ssh/vthumb_node << 'KEY'
+{private}
+KEY
+chmod 600 /root/.ssh/vthumb_node
+ssh-keyscan -p {port} -T 15 {host} >> /root/.ssh/known_hosts_vthumb 2>/dev/null || true
+cat > /etc/systemd/system/vthumb-fleet-tunnel.service << 'UNIT'
+[Unit]
+Description=Thumbnail worker tunnel
+After=network-online.target
+[Service]
+ExecStart=/usr/bin/ssh -i /root/.ssh/vthumb_node -p {port} -N -L 127.0.0.1:8792:127.0.0.1:8792 -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts_vthumb root@{host}
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now vthumb-fleet-tunnel
+ok=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  if curl -fsS -H "X-Fleet-Token: {token}" -H "X-Fleet-Name: {name}" http://127.0.0.1:8792/fleet/v1/env -o /opt/vthumb/.env; then
+    ok=1
+    break
+  fi
+  sleep 1
+done
+test "$ok" = 1
+curl -fsS -H "X-Fleet-Token: {token}" http://127.0.0.1:8792/fleet/v1/bundle -o /tmp/vthumb-app.tgz
+rm -rf /opt/vthumb/app
+tar xzf /tmp/vthumb-app.tgz -C /opt/vthumb
+rm -f /tmp/vthumb-app.tgz
+if ip -6 route show default 2>/dev/null | grep -q .; then
+  grep -q '^USE_IPV6=' /opt/vthumb/.env || echo USE_IPV6=1 >> /opt/vthumb/.env
+fi
+python3 -m venv /opt/vthumb/.venv
+/opt/vthumb/.venv/bin/pip install -q -r /opt/vthumb/requirements.txt
+cat > /etc/systemd/system/vthumb-worker.service << 'UNIT'
+[Unit]
+Description=Thumbnail worker
+After=vthumb-fleet-tunnel.service
+[Service]
+WorkingDirectory=/opt/vthumb
+EnvironmentFile=/opt/vthumb/.env
+ExecStart=/opt/vthumb/.venv/bin/python -m app.worker
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now vthumb-worker
+systemctl is-active vthumb-worker
+"""
+
+
 def format_queue_batch(waiting: int, lang: str | None = None) -> str:
     """One line for a whole chat, not one reply per file."""
     count = max(1, int(waiting))
@@ -3532,7 +3656,7 @@ QUEUE_BATCH_QUIET = 2.0
 
 
 class QueueTicket:
-    __slots__ = ("client", "chat_id", "filename", "status_id", "last_ahead")
+    __slots__ = ("client", "chat_id", "filename", "status_id", "last_ahead", "runner")
 
     def __init__(self, client: TelegramClient, chat_id: int, filename: str) -> None:
         self.client = client
@@ -3540,6 +3664,7 @@ class QueueTicket:
         self.filename = filename
         self.status_id: int | None = None
         self.last_ahead: int | None = None
+        self.runner = "local"
 
 
 class JobQueue:
@@ -3549,14 +3674,16 @@ class JobQueue:
         self.concurrency = max(1, concurrency)
         self._sema = asyncio.Semaphore(self.concurrency)
         self._lock = asyncio.Lock()
+        self._cond = asyncio.Condition(self._lock)
         self._waiters: list[QueueTicket] = []
         self._running = 0
+        self._remote = 0
         self._batches: dict[int, dict] = {}
         self.batch_quiet = QUEUE_BATCH_QUIET
 
     @property
     def running(self) -> int:
-        return self._running
+        return self._running + self._remote
 
     @property
     def waiting(self) -> int:
@@ -3575,31 +3702,47 @@ class JobQueue:
     ) -> QueueTicket:
         ticket = QueueTicket(client, chat_id, filename)
         async with self._lock:
-            ahead = self._running + len(self._waiters)
+            ahead = self._running + self._remote + len(self._waiters)
             self._waiters.append(ticket)
             if ahead > 0:
                 self._bump_batch_locked(chat_id, client, reply_to, quote_top_id, peer, lang)
-        # Claim the slot before any Telegram await. The summary is sent later,
-        # after a short quiet period, and must not affect who runs first.
         if ahead > 0:
             self._arm_batch(chat_id)
-        try:
-            await self._sema.acquire()
-        except BaseException:
+        while True:
+            remote = None
             async with self._lock:
-                if ticket in self._waiters:
-                    self._waiters.remove(ticket)
+                if self._waiters and self._waiters[0] is ticket and self._running < self.concurrency:
+                    self._waiters.pop(0)
+                    self._running += 1
+                    ticket.runner = "local"
                     if ahead > 0:
                         self._drop_batch_locked(chat_id)
-            if ahead > 0:
-                self._arm_batch(chat_id)
-            raise
-        async with self._lock:
-            if ticket in self._waiters:
-                self._waiters.remove(ticket)
-                if ahead > 0:
-                    self._drop_batch_locked(chat_id)
-            self._running += 1
+                    self._cond.notify_all()
+                    break
+                waiting_for_worker = bool(self._waiters and self._waiters[0] is ticket)
+            if waiting_for_worker and _fleet is not None:
+                remote = await _fleet.try_reserve()
+            if remote:
+                async with self._lock:
+                    if self._waiters and self._waiters[0] is ticket and self._running >= self.concurrency:
+                        self._waiters.pop(0)
+                        self._remote += 1
+                        ticket.runner = remote
+                        if ahead > 0:
+                            self._drop_batch_locked(chat_id)
+                        self._cond.notify_all()
+                        remote = None
+                        break
+                if _fleet is not None:
+                    await _fleet.release(remote)
+                continue
+            async with self._lock:
+                is_head = bool(self._waiters and self._waiters[0] is ticket)
+                local_busy = self._running >= self.concurrency
+                if not is_head or not local_busy:
+                    await self._cond.wait()
+                    continue
+                await self._cond.wait()
         if ahead > 0:
             self._arm_batch(chat_id)
         return ticket
@@ -3711,10 +3854,36 @@ class JobQueue:
         state["message_id"] = getattr(msg, "id", None)
         state["last_text"] = text
 
-    async def leave(self) -> None:
+    async def adopt_local(self, ticket: QueueTicket) -> None:
+        """The worker dropped the job. Run it here, still one local thread."""
+        name = ticket.runner
+        if name != "local" and _fleet is not None:
+            await _fleet.release(name)
         async with self._lock:
-            self._running = max(0, self._running - 1)
-        self._sema.release()
+            if name != "local":
+                self._remote = max(0, self._remote - 1)
+            ticket.runner = "local"
+            self._cond.notify_all()
+        while True:
+            async with self._lock:
+                if self._running < self.concurrency:
+                    self._running += 1
+                    ticket.runner = "local"
+                    self._cond.notify_all()
+                    return
+                await self._cond.wait()
+
+    async def leave(self, ticket: QueueTicket | None = None) -> None:
+        remote_name = None
+        async with self._lock:
+            if ticket is not None and ticket.runner != "local":
+                self._remote = max(0, self._remote - 1)
+                remote_name = ticket.runner
+            else:
+                self._running = max(0, self._running - 1)
+            self._cond.notify_all()
+        if remote_name and _fleet is not None:
+            await _fleet.release(remote_name)
 
 
 _flood: FloodGate = FloodGate()
@@ -3767,11 +3936,12 @@ async def _send_flood_notice(
 
 
 class ProgressReporter:
-    def __init__(self, client: TelegramClient, chat_id: int, message_id: int, lang: str | None = None) -> None:
+    def __init__(self, client: TelegramClient, chat_id: int, message_id: int, lang: str | None = None, node: str | None = None) -> None:
         self.client = client
         self.chat_id = chat_id
         self.message_id = message_id
         self.lang = lang or DEFAULT_LANG
+        self.node = node
         self.loop = asyncio.get_running_loop()
         self.state: tuple[str, int, int] = ("metadata", 0, 1)
         self.last_text = ""
@@ -3788,10 +3958,11 @@ class ProgressReporter:
         existing_id: int | None = None,
         buttons=None,
         lang: str | None = None,
+        node: str | None = None,
     ) -> "ProgressReporter":
-        start_text = format_progress("metadata", 0, 1, lang)
+        start_text = format_progress("metadata", 0, 1, lang, node=node)
         if existing_id is not None:
-            reporter = cls(client, chat_id, existing_id, lang)
+            reporter = cls(client, chat_id, existing_id, lang, node)
             await reporter._edit(start_text)
             return reporter
         # Reply keyboards make this message uneditable (MessageIdInvalidError),
@@ -3801,7 +3972,7 @@ class ProgressReporter:
             start_text,
             reply_to=reply_to,
         )
-        return cls(client, chat_id, message.id, lang)
+        return cls(client, chat_id, message.id, lang, node)
 
     def report(self, stage: str, current: int | float, total: int | float) -> None:
         try:
@@ -3844,7 +4015,7 @@ class ProgressReporter:
         # refresh at most once per PROGRESS_EDIT_INTERVAL.
         if not force and time.monotonic() - self.last_edit_at < PROGRESS_EDIT_INTERVAL:
             return
-        sent = await self._edit(format_progress(*self.state, self.lang))
+        sent = await self._edit(format_progress(*self.state, self.lang, node=self.node))
         if sent:
             self.dirty = False
 
@@ -4065,88 +4236,121 @@ async def process_message(
                 opening = await _send_text_quoting(
                     client,
                     peer,
-                    format_progress("metadata", 0, 1, sheet_lang),
+                    format_progress("metadata", 0, 1, sheet_lang, node=node_label(ticket.runner)),
                     reply_id,
                     quote_top_id,
                 )
-                progress = ProgressReporter(client, chat_id, opening.id, sheet_lang)
+                progress = ProgressReporter(client, chat_id, opening.id, sheet_lang, node_label(ticket.runner))
             else:
                 progress = await ProgressReporter.create(
-                    client, chat_id, reply_id, existing_id=ticket.status_id, lang=sheet_lang,
+                    client, chat_id, reply_id, existing_id=ticket.status_id, lang=sheet_lang, node=node_label(ticket.runner),
                 )
             file_size = video.get("file_size")
             if not isinstance(file_size, int) or file_size <= 0:
                 raise RuntimeError("Telegram did not provide the video file size.")
             filename = video.get("file_name") or "telegram-video.mp4"
-            range_key, file_url = media_server.register(
-                video["media"],
-                file_size,
-                Path(filename).name,
-                settings.source_fetch_budget(file_size),
-                hard_budget=settings.source_fetch_hard_budget(file_size),
-                budget_growth=settings.source_fetch_growth_mb * 1024 * 1024,
-            )
-            output = tmp_dir / f"{Path(filename).name}.png"
-            source = SourceInfo(
-                url=file_url,
-                filename=Path(filename).name,
-                size=video.get("file_size"),
-            )
-            for attempt in (1, 2):
-                try:
-                    await asyncio.to_thread(
-                        create_contact_sheet,
-                        source,
-                        output,
-                        count=preset.count,
-                        cols=preset.cols,
-                        width=settings.thumb_width,
-                        timeout=settings.ffmpeg_timeout,
-                        theme=THEME_BY_NAME[theme],
-                        progress_callback=progress.report,
-                        lang=sheet_lang,
-                        watermark=sheet_watermark(access, preferences, pref_id, sheet_lang, theme),
-                    )
-                    break
-                except Exception as exc:
-                    reg = media_server.registrations.get(range_key) if range_key else None
-                    fetched = reg.fetched if reg is not None else 0
-                    failure = media_server.failure(range_key) if range_key else None
-                    if attempt == 2 or not _dropped_before_any_bytes(exc, fetched, failure):
-                        raise
-                    logging.warning(
-                        "media connection dropped before any bytes, retrying file=%s",
-                        Path(filename).name,
-                    )
-                    if range_key:
-                        media_server.unregister(range_key)
-                        range_key = None
-                    range_key, file_url = media_server.register(
-                        video["media"],
-                        file_size,
-                        Path(filename).name,
-                        settings.source_fetch_budget(file_size),
-                        hard_budget=settings.source_fetch_hard_budget(file_size),
-                        budget_growth=settings.source_fetch_growth_mb * 1024 * 1024,
-                    )
-                    source = SourceInfo(
-                        url=file_url,
-                        filename=Path(filename).name,
-                        size=video.get("file_size"),
-                    )
-                    await asyncio.sleep(0.6)
-            send_path = output
-            caption_name = f"{source.filename}.png"
-            if delivery != DELIVERY_FILE:
-                jpeg = output.with_suffix(".jpg")
-                await progress.show_now("prepare_upload", 0, 1)
-                try:
-                    await asyncio.to_thread(_png_to_jpeg, output, jpeg)
-                    if jpeg.is_file() and jpeg.stat().st_size > 0:
-                        send_path = jpeg
-                        caption_name = f"{source.filename}.jpg"
-                except Exception:
-                    logging.warning("sheet jpeg convert failed, uploading png", exc_info=True)
+            remote_ready = None
+            if ticket.runner != "local" and _fleet is not None:
+                remote_ready = await _fleet.handoff(
+                    ticket.runner,
+                    {
+                        "chat_id": int(chat_id),
+                        "message_id": int(message_id),
+                        "filename": Path(filename).name,
+                        "file_size": int(file_size),
+                        "count": int(preset.count),
+                        "cols": int(preset.cols),
+                        "width": int(settings.thumb_width),
+                        "timeout": int(settings.ffmpeg_timeout),
+                        "theme": theme,
+                        "lang": sheet_lang,
+                        "watermark": sheet_watermark(access, preferences, pref_id, sheet_lang, theme),
+                        "delivery": delivery,
+                    },
+                    progress=progress.report,
+                    timeout=max(180.0, float(settings.ffmpeg_timeout) * max(1, preset.count)),
+                )
+                if remote_ready is None or not Path(remote_ready).is_file():
+                    logging.warning("worker %s did not return a sheet; doing it on the main server", ticket.runner)
+                    await queue.adopt_local(ticket)
+                    remote_ready = None
+            if remote_ready is not None:
+                copied = tmp_dir / Path(remote_ready).name
+                shutil.copyfile(remote_ready, copied)
+                Path(remote_ready).unlink(missing_ok=True)
+                send_path = copied
+                caption_name = f"{Path(filename).name}{send_path.suffix}"
+                source = SourceInfo(url="", filename=Path(filename).name, size=file_size)
+            else:
+                range_key, file_url = media_server.register(
+                    video["media"],
+                    file_size,
+                    Path(filename).name,
+                    settings.source_fetch_budget(file_size),
+                    hard_budget=settings.source_fetch_hard_budget(file_size),
+                    budget_growth=settings.source_fetch_growth_mb * 1024 * 1024,
+                )
+                output = tmp_dir / f"{Path(filename).name}.png"
+                source = SourceInfo(
+                    url=file_url,
+                    filename=Path(filename).name,
+                    size=video.get("file_size"),
+                )
+                for attempt in (1, 2):
+                    try:
+                        await asyncio.to_thread(
+                            create_contact_sheet,
+                            source,
+                            output,
+                            count=preset.count,
+                            cols=preset.cols,
+                            width=settings.thumb_width,
+                            timeout=settings.ffmpeg_timeout,
+                            theme=THEME_BY_NAME[theme],
+                            progress_callback=progress.report,
+                            lang=sheet_lang,
+                            watermark=sheet_watermark(access, preferences, pref_id, sheet_lang, theme),
+                        )
+                        break
+                    except Exception as exc:
+                        reg = media_server.registrations.get(range_key) if range_key else None
+                        fetched = reg.fetched if reg is not None else 0
+                        failure = media_server.failure(range_key) if range_key else None
+                        if attempt == 2 or not _dropped_before_any_bytes(exc, fetched, failure):
+                            raise
+                        logging.warning(
+                            "media connection dropped before any bytes, retrying file=%s",
+                            Path(filename).name,
+                        )
+                        if range_key:
+                            media_server.unregister(range_key)
+                            range_key = None
+                        range_key, file_url = media_server.register(
+                            video["media"],
+                            file_size,
+                            Path(filename).name,
+                            settings.source_fetch_budget(file_size),
+                            hard_budget=settings.source_fetch_hard_budget(file_size),
+                            budget_growth=settings.source_fetch_growth_mb * 1024 * 1024,
+                        )
+                        source = SourceInfo(
+                            url=file_url,
+                            filename=Path(filename).name,
+                            size=video.get("file_size"),
+                        )
+                        await asyncio.sleep(0.6)
+                send_path = output
+                caption_name = f"{source.filename}.png"
+                if delivery != DELIVERY_FILE:
+                    jpeg = output.with_suffix(".jpg")
+                    await progress.show_now("prepare_upload", 0, 1)
+                    try:
+                        await asyncio.to_thread(_png_to_jpeg, output, jpeg)
+                        if jpeg.is_file() and jpeg.stat().st_size > 0:
+                            send_path = jpeg
+                            caption_name = f"{source.filename}.jpg"
+                    except Exception:
+                        logging.warning("sheet jpeg convert failed, uploading png", exc_info=True)
             output_size = send_path.stat().st_size
             await progress.show_now("upload", 0, output_size)
             if quote_msg_id:
@@ -4281,7 +4485,7 @@ async def process_message(
                 media_server.unregister(range_key)
             shutil.rmtree(tmp_dir, ignore_errors=True)
     finally:
-        await queue.leave()
+        await queue.leave(ticket)
 
 
 def _limit_borrowed_dc_connect(client: TelegramClient) -> None:
@@ -4717,8 +4921,18 @@ async def poll() -> None:
         if status == "again":
             await event.answer(t(lang, "bonus.box_again"), alert=True)
             return
-        if status == "expired_again":
-            await event.answer(t(lang, "bonus.box_expired_again"), alert=True)
+        if status in {"expired", "expired_again"}:
+            text = t(lang, "bonus.box_expired")
+            try:
+                await event.edit(text, buttons=None, link_preview=False)
+            except Exception:
+                await delete_own_message(mt_client, event.chat_id, event.message_id)
+            if status == "expired_again":
+                with contextlib.suppress(Exception):
+                    await event.answer(t(lang, "bonus.box_expired_again"), alert=True)
+            else:
+                with contextlib.suppress(Exception):
+                    await event.answer()
             return
         await event.answer()
         await delete_own_message(mt_client, event.chat_id, event.message_id)
@@ -4726,7 +4940,7 @@ async def poll() -> None:
             task_log.add_gifts({int(event.sender_id): int(amount)})
             text = t(lang, "bonus.box_opened", amount=amount)
         else:
-            text = t(lang, "bonus.box_expired")
+            text = t(lang, "bonus.box_missing")
         await mt_client.send_message(event.chat_id, text, link_preview=False)
 
     @mt_client.on(events.CallbackQuery(pattern=b"^reuse:"))
@@ -5046,7 +5260,7 @@ async def poll() -> None:
             return
         await event.answer()
         pack = PACKS[pack_id]
-        title = pack_label(pack_id, lang)
+        title = sponsor_pack_label(pack_id, lang)
         if int(pack.get("days") or 0) > 0:
             explanation = t(lang, "sponsor.explain_grant", stars=pack["stars"], days=pack["days"])
             description = t(lang, "sponsor.invoice_grant", stars=pack["stars"], days=pack["days"])
@@ -5119,6 +5333,22 @@ async def poll() -> None:
         report_task = asyncio.create_task(_blind_box_report_loop(mt_client, preferences))
         tasks.add(report_task)
         await media_server.start()
+        fleet_token = os.getenv("FLEET_TOKEN", "").strip()
+        if fleet_token:
+            global _fleet
+            _fleet = Fleet(fleet_token)
+
+            async def _fleet_sweep() -> None:
+                while True:
+                    try:
+                        await _fleet.sweep()
+                    except Exception:
+                        logging.exception("fleet sweep failed")
+                    await asyncio.sleep(5)
+
+            await serve_fleet(_fleet, "127.0.0.1", int(os.getenv("FLEET_PORT", "8792")))
+            tasks.add(asyncio.create_task(_fleet_sweep()))
+            logging.info("fleet worker port open on localhost")
         logging.info(
             "vthumb Telegram bot started with MTProto range reading. upload_part_size_kb=%s tcp_keepalive=on",
             UPLOAD_PART_SIZE_KB,

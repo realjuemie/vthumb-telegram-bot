@@ -188,6 +188,8 @@ class BotCommandTests(unittest.TestCase):
                 self.assertEqual(due[0]["total"], 3)
                 await store.mark_reported(box_id)
                 self.assertEqual(await store.pending_reports(expires + 5), [])
+                self.assertEqual((await store.claim(box_id, 9, now=expires + 5))[0], "expired_again")
+                self.assertEqual((await store.claim(box_id, 4, now=expires - 10))[0], "expired")
 
         asyncio.run(check())
         notice = t("zh", "bonus.box_notice", hours=48, until="2026-12-21 18:00")
