@@ -239,6 +239,19 @@ class BotCommandTests(unittest.TestCase):
         self.assertIn("▰", text)
         self.assertIn("▱", text)
 
+    def test_progress_node_follows_language(self) -> None:
+        from app.bot import node_label
+
+        chinese = format_progress("frames", 1, 4, "zh", node=node_label("local", "zh"))
+        english = format_progress("frames", 1, 4, "en", node=node_label("local", "en"))
+        self.assertIn("主节点", chinese)
+        self.assertIn("正在截取画面", chinese)
+        self.assertIn("Main node", english)
+        self.assertIn("Extracting frames", english)
+        self.assertNotIn("主节点", english)
+        self.assertEqual(node_label("worker", "en"), "Worker 1")
+        self.assertEqual(node_label("worker", "zh"), "副节点 1")
+
     def test_upload_progress_reaches_one_hundred_percent(self) -> None:
         self.assertIn("100%", format_progress("upload", 1024, 1024))
 

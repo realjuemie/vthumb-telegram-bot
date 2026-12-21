@@ -156,12 +156,14 @@ class Fleet:
         future.set_result({"path": path, "error": error})
         return True
 
-    def display_name(self, name: str) -> str:
+    def worker_index(self, name: str) -> int:
         try:
-            index = list(self._workers).index(name) + 1
+            return list(self._workers).index(name) + 1
         except ValueError:
-            index = 1
-        return f"副节点 {index}"
+            return 1
+
+    def display_name(self, name: str) -> str:
+        return f"副节点 {self.worker_index(name)}"
 
     async def status_lines(self, local_busy: bool) -> list[str]:
         now = time.monotonic()
@@ -195,6 +197,9 @@ def app_bundle() -> bytes:
         req = root.parent / "requirements.txt"
         if req.is_file():
             archive.add(req, arcname="requirements.txt")
+        ctl = root.parent / "scripts" / "vthumb-node"
+        if ctl.is_file():
+            archive.add(ctl, arcname="vthumb-node")
     return buf.getvalue()
 
 
@@ -212,6 +217,123 @@ def worker_env(name: str) -> bytes:
         "ACCESS_FILE=/opt/vthumb/data/access.json",
     ])
     return ("\n".join(lines) + "\n").encode()
+
+
+def node_setup_script(name: str) -> str | None:
+    """The long install steps. The pasted command only opens the tunnel, then runs this."""
+    host = os.getenv("FLEET_SSH_HOST", "").strip()
+    port = os.getenv("FLEET_SSH_PORT", "").strip()
+    token = os.getenv("FLEET_TOKEN", "").strip()
+    if not host or not port.isdigit() or not token:
+        return None
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", name)[:32] or "node"
+    return f"""set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq ffmpeg python3-venv python3-pip openssh-client ca-certificates curl
+mkdir -p /root/.ssh /opt/vthumb/data
+test -s /root/.ssh/vthumb_node
+cat > /etc/systemd/system/vthumb-fleet-tunnel.service << 'UNIT'
+[Unit]
+Description=Thumbnail worker tunnel
+After=network-online.target
+[Service]
+ExecStart=/usr/bin/ssh -i /root/.ssh/vthumb_node -p {port} -N -L 127.0.0.1:8792:127.0.0.1:8792 -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts_vthumb root@{host}
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+UNIT
+curl -fsS -H "X-Fleet-Token: {token}" -H "X-Fleet-Name: {safe}" http://127.0.0.1:8792/fleet/v1/env -o /opt/vthumb/.env
+curl -fsS -H "X-Fleet-Token: {token}" http://127.0.0.1:8792/fleet/v1/bundle -o /tmp/vthumb-app.tgz
+rm -rf /opt/vthumb/app
+tar xzf /tmp/vthumb-app.tgz -C /opt/vthumb
+rm -f /tmp/vthumb-app.tgz
+if ip -6 route show default 2>/dev/null | grep -q .; then
+  grep -q '^USE_IPV6=' /opt/vthumb/.env || echo USE_IPV6=1 >> /opt/vthumb/.env
+fi
+python3 -m venv /opt/vthumb/.venv
+/opt/vthumb/.venv/bin/pip install -q -r /opt/vthumb/requirements.txt
+pkill -f -- '-i /root/.ssh/vthumb_node' || true
+sleep 0.5
+systemctl daemon-reload
+systemctl enable --now vthumb-fleet-tunnel
+ok=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  if curl -fsS -o /dev/null -H "X-Fleet-Token: {token}" http://127.0.0.1:8792/fleet/v1/env; then
+    ok=1
+    break
+  fi
+  sleep 1
+done
+test "$ok" = 1
+cat > /etc/systemd/system/vthumb-worker.service << 'UNIT'
+[Unit]
+Description=Thumbnail worker
+After=vthumb-fleet-tunnel.service
+[Service]
+WorkingDirectory=/opt/vthumb
+EnvironmentFile=/opt/vthumb/.env
+ExecStart=/opt/vthumb/.venv/bin/python -m app.worker
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now vthumb-worker
+systemctl is-active vthumb-worker
+if [ -f /opt/vthumb/vthumb-node ]; then
+  cp /opt/vthumb/vthumb-node /usr/local/bin/vthumb-node
+  chmod 755 /usr/local/bin/vthumb-node
+fi
+echo "以后可以直接用：vthumb-node start 、 vthumb-node stop 、 vthumb-node threads 2"
+"""
+
+
+def node_setup_script_termux(name: str) -> str | None:
+    """Install into the Termux home directory. No root and no systemd."""
+    token = os.getenv("FLEET_TOKEN", "").strip()
+    if not token:
+        return None
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", name)[:32] or "node"
+    return f"""set -e
+mkdir -p "$HOME/vthumb/data"
+curl -fsS -H "X-Fleet-Token: {token}" -H "X-Fleet-Name: {safe}" http://127.0.0.1:8792/fleet/v1/env -o "$HOME/vthumb/.env"
+echo "ACCESS_FILE=$HOME/vthumb/data/access.json" >> "$HOME/vthumb/.env"
+curl -fsS -H "X-Fleet-Token: {token}" http://127.0.0.1:8792/fleet/v1/bundle -o "$HOME/vthumb/app.tgz"
+rm -rf "$HOME/vthumb/app"
+tar xzf "$HOME/vthumb/app.tgz" -C "$HOME/vthumb"
+rm -f "$HOME/vthumb/app.tgz"
+pkg update -y
+pkg install -y libplacebo
+pkg upgrade -y
+pkg install -y python libjpeg-turbo libpng zlib
+python -m venv "$HOME/vthumb/.venv"
+"$HOME/vthumb/.venv/bin/pip" install -q -r "$HOME/vthumb/requirements.txt"
+if command -v termux-wake-lock >/dev/null 2>&1; then termux-wake-lock || true; fi
+set -a
+. "$HOME/vthumb/.env"
+set +a
+cd "$HOME/vthumb"
+if command -v setsid >/dev/null 2>&1; then
+  setsid nohup "$HOME/vthumb/.venv/bin/python" -m app.worker >> "$HOME/vthumb/worker.log" 2>&1 < /dev/null &
+else
+  nohup "$HOME/vthumb/.venv/bin/python" -m app.worker >> "$HOME/vthumb/worker.log" 2>&1 < /dev/null &
+fi
+disown || true
+sleep 2
+echo ""
+echo "安装结束。回到提示符是正常的。"
+echo "按回车只是换一行，不会关掉节点。"
+echo "不要划掉 Termux。"
+if [ -f "$HOME/vthumb/vthumb-node" ]; then
+  cp "$HOME/vthumb/vthumb-node" "$PREFIX/bin/vthumb-node"
+  chmod 755 "$PREFIX/bin/vthumb-node"
+fi
+echo "以后可以直接用：vthumb-node start 、 vthumb-node stop 、 vthumb-node threads 2"
+tail -n 20 "$HOME/vthumb/worker.log"
+"""
 
 
 async def serve_fleet(fleet: Fleet, host: str, port: int) -> asyncio.AbstractServer:
@@ -276,6 +398,14 @@ async def serve_fleet(fleet: Fleet, host: str, port: int) -> asyncio.AbstractSer
                 return
             if path == "/fleet/v1/env":
                 await _send(writer, 200, worker_env(headers.get("x-fleet-name") or "node"))
+                return
+            if path == "/fleet/v1/setup":
+                kind = (headers.get("x-fleet-os") or "").lower()
+                if kind == "termux":
+                    script = node_setup_script_termux(headers.get("x-fleet-name") or "node")
+                else:
+                    script = node_setup_script(headers.get("x-fleet-name") or "node")
+                await _send(writer, 200 if script else 404, (script or "no").encode())
                 return
             await _send(writer, 404, b"no")
         except Exception:

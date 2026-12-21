@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import contextlib
 import html
 import json
@@ -3551,12 +3552,11 @@ def format_queue_status(ahead: int, filename: str, lang: str | None = None) -> s
     return t(lang, "queue.joined", ahead=ahead, name=name)
 
 
-def node_label(runner: str) -> str:
+def node_label(runner: str, lang: str | None = None) -> str:
     if runner == "local":
-        return "主节点"
-    if _fleet is not None:
-        return _fleet.display_name(runner)
-    return "副节点 1"
+        return t(lang, "node.main")
+    index = _fleet.worker_index(runner) if _fleet is not None else 1
+    return t(lang, "node.worker", n=index)
 
 
 def build_node_script() -> str | None:
@@ -3584,65 +3584,52 @@ def build_node_script() -> str | None:
         with auth.open("a") as handle:
             handle.write(f'restrict,port-forwarding,permitopen="127.0.0.1:8792" {public}\n')
         auth.chmod(0o600)
-    return f"""set -e
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq ffmpeg python3-venv python3-pip openssh-client ca-certificates curl
-mkdir -p /root/.ssh /opt/vthumb/data
-umask 077
-cat > /root/.ssh/vthumb_node << 'KEY'
-{private}
-KEY
-chmod 600 /root/.ssh/vthumb_node
-ssh-keyscan -p {port} -T 15 {host} >> /root/.ssh/known_hosts_vthumb 2>/dev/null || true
-cat > /etc/systemd/system/vthumb-fleet-tunnel.service << 'UNIT'
-[Unit]
-Description=Thumbnail worker tunnel
-After=network-online.target
-[Service]
-ExecStart=/usr/bin/ssh -i /root/.ssh/vthumb_node -p {port} -N -L 127.0.0.1:8792:127.0.0.1:8792 -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts_vthumb root@{host}
-Restart=always
-RestartSec=3
-[Install]
-WantedBy=multi-user.target
-UNIT
-systemctl daemon-reload
-systemctl enable --now vthumb-fleet-tunnel
-ok=0
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-  if curl -fsS -H "X-Fleet-Token: {token}" -H "X-Fleet-Name: {name}" http://127.0.0.1:8792/fleet/v1/env -o /opt/vthumb/.env; then
-    ok=1
-    break
-  fi
-  sleep 1
-done
-test "$ok" = 1
-curl -fsS -H "X-Fleet-Token: {token}" http://127.0.0.1:8792/fleet/v1/bundle -o /tmp/vthumb-app.tgz
-rm -rf /opt/vthumb/app
-tar xzf /tmp/vthumb-app.tgz -C /opt/vthumb
-rm -f /tmp/vthumb-app.tgz
-if ip -6 route show default 2>/dev/null | grep -q .; then
-  grep -q '^USE_IPV6=' /opt/vthumb/.env || echo USE_IPV6=1 >> /opt/vthumb/.env
-fi
-python3 -m venv /opt/vthumb/.venv
-/opt/vthumb/.venv/bin/pip install -q -r /opt/vthumb/requirements.txt
-cat > /etc/systemd/system/vthumb-worker.service << 'UNIT'
-[Unit]
-Description=Thumbnail worker
-After=vthumb-fleet-tunnel.service
-[Service]
-WorkingDirectory=/opt/vthumb
-EnvironmentFile=/opt/vthumb/.env
-ExecStart=/opt/vthumb/.venv/bin/python -m app.worker
-Restart=always
-RestartSec=5
-[Install]
-WantedBy=multi-user.target
-UNIT
-systemctl daemon-reload
-systemctl enable --now vthumb-worker
-systemctl is-active vthumb-worker
-"""
+    blob = base64.b64encode((private.strip() + "\n").encode()).decode()
+    wrapped = "\n".join(blob[i:i + 64] for i in range(0, len(blob), 64))
+    return (
+        "set -e\n"
+        "if [ -n \"$TERMUX_VERSION\" ]; then\n"
+        "  pkg update -y\n"
+        "  pkg uninstall -y ffmpeg >/dev/null 2>&1 || true\n"
+        "  pkg install -y libplacebo\n"
+        "  pkg upgrade -y\n"
+        "  pkg install -y openssh python ffmpeg curl || true\n"
+        "  if ! command -v ffmpeg >/dev/null 2>&1; then echo 'ffmpeg 没装好。请先在 Termux 执行 pkg upgrade，完成后再粘贴。'; exit 1; fi\n"
+        "  echo 'ffmpeg 已就绪，继续连接。'\n"
+        "  KEYFILE=\"$HOME/.ssh/vthumb_node\"\n"
+        "  BASE=\"$HOME/vthumb\"\n"
+        "  OS=termux\n"
+        "else\n"
+        "  if [ \"$(id -u)\" != 0 ]; then echo '请先输入 sudo -i ，看到 # 后再粘贴'; exit 1; fi\n"
+        "  KEYFILE=/root/.ssh/vthumb_node\n"
+        "  BASE=/opt/vthumb\n"
+        "  OS=linux\n"
+        "fi\n"
+        "umask 077\n"
+        "mkdir -p \"${KEYFILE%/*}\" \"$BASE\"\n"
+        "cat > \"$BASE/node.conf\" << EOF\n"
+        "ROLE=worker\n"
+        "KEYFILE=$KEYFILE\n"
+        f"SSH_HOST={host}\n"
+        f"SSH_PORT={port}\n"
+        "EOF\n"
+        "base64 -d > \"$KEYFILE\" << 'KEY'\n"
+        f"{wrapped}\n"
+        "KEY\n"
+        "chmod 600 \"$KEYFILE\"\n"
+        "test -s \"$KEYFILE\"\n"
+        "ssh -i \"$KEYFILE\" -p "
+        f"{port} -f -N "
+        "-L 127.0.0.1:8792:127.0.0.1:8792 "
+        "-o BatchMode=yes -o IdentitiesOnly=yes -o PreferredAuthentications=publickey "
+        "-o ExitOnForwardFailure=yes -o ServerAliveInterval=15 "
+        "-o StrictHostKeyChecking=accept-new "
+        "-o UserKnownHostsFile=\"$HOME/.ssh/known_hosts_vthumb\" "
+        f"root@{host}\n"
+        f"curl -fsS -H 'X-Fleet-Token: {token}' -H 'X-Fleet-Name: {name}' -H \"X-Fleet-Os: $OS\" "
+        "http://127.0.0.1:8792/fleet/v1/setup | bash\n"
+        "set +e\n"
+    )
 
 
 def format_queue_batch(waiting: int, lang: str | None = None) -> str:
@@ -4236,14 +4223,14 @@ async def process_message(
                 opening = await _send_text_quoting(
                     client,
                     peer,
-                    format_progress("metadata", 0, 1, sheet_lang, node=node_label(ticket.runner)),
+                    format_progress("metadata", 0, 1, sheet_lang, node=node_label(ticket.runner, sheet_lang)),
                     reply_id,
                     quote_top_id,
                 )
-                progress = ProgressReporter(client, chat_id, opening.id, sheet_lang, node_label(ticket.runner))
+                progress = ProgressReporter(client, chat_id, opening.id, sheet_lang, node_label(ticket.runner, sheet_lang))
             else:
                 progress = await ProgressReporter.create(
-                    client, chat_id, reply_id, existing_id=ticket.status_id, lang=sheet_lang, node=node_label(ticket.runner),
+                    client, chat_id, reply_id, existing_id=ticket.status_id, lang=sheet_lang, node=node_label(ticket.runner, sheet_lang),
                 )
             file_size = video.get("file_size")
             if not isinstance(file_size, int) or file_size <= 0:
@@ -4416,7 +4403,7 @@ async def process_message(
                 )
             if access is not None and forward is not None:
                 await _forward_note_success(
-                    client, access, forward, message, output,
+                    client, access, forward, message, send_path,
                     requester_id=preference_user_id,
                     requester_label=mention_label,
                 )

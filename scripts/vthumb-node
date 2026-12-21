@@ -1,0 +1,201 @@
+#!/bin/sh
+# Start, stop, and set how many jobs this machine runs at once.
+# Termux, a Linux worker, and the main server all use this same command.
+set -eu
+
+usage() {
+  echo "用法："
+  echo "  vthumb-node start"
+  echo "  vthumb-node stop"
+  echo "  vthumb-node status"
+  echo "  vthumb-node threads 数量"
+  echo "数量是这台机器同时做几条。主服务器改的是主节点，其他机器改的是这台副节点。"
+}
+
+base_dir() {
+  if [ -n "${TERMUX_VERSION:-}" ] && [ -f "$HOME/vthumb/node.conf" ]; then
+    echo "$HOME/vthumb"
+    return
+  fi
+  if [ -f /opt/vthumb/node.conf ]; then
+    echo /opt/vthumb
+    return
+  fi
+  if [ -d /opt/vthumb-bot ]; then
+    echo /opt/vthumb-bot
+    return
+  fi
+  echo ""
+}
+
+is_main() {
+  [ -d /opt/vthumb-bot ] && [ ! -f /opt/vthumb/node.conf ] && [ -z "${TERMUX_VERSION:-}" ]
+}
+
+env_file() {
+  if is_main; then
+    echo /opt/vthumb-bot/.env
+  else
+    echo "$(base_dir)/.env"
+  fi
+}
+
+set_env_key() {
+  file=$1
+  key=$2
+  value=$3
+  if [ ! -f "$file" ]; then
+    echo "找不到 $file"
+    exit 1
+  fi
+  if grep -q "^${key}=" "$file"; then
+    sed -i "s/^${key}=.*/${key}=${value}/" "$file"
+  else
+    echo "${key}=${value}" >> "$file"
+  fi
+}
+
+worker_pids() {
+  base=$(base_dir)
+  ps -A -o pid=,args= 2>/dev/null | awk -v base="$base" '
+    index($0, base "/.venv/bin/python") && index($0, "app.worker") && !index($0, "awk") { print $1 }
+  '
+}
+
+ensure_tunnel() {
+  base=$(base_dir)
+  # shellcheck disable=SC1091
+  . "$base/node.conf"
+  if curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:8792/fleet/v1/env \
+    -H "X-Fleet-Token: unused" 2>/dev/null; then
+    return 0
+  fi
+  # A 401 still means the tunnel is up.
+  code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 http://127.0.0.1:8792/fleet/v1/env || true)
+  if [ "$code" = "401" ] || [ "$code" = "200" ]; then
+    return 0
+  fi
+  ssh -i "$KEYFILE" -p "$SSH_PORT" -f -N \
+    -L 127.0.0.1:8792:127.0.0.1:8792 \
+    -o BatchMode=yes -o IdentitiesOnly=yes -o PreferredAuthentications=publickey \
+    -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+    -o StrictHostKeyChecking=accept-new \
+    -o UserKnownHostsFile="$HOME/.ssh/known_hosts_vthumb" \
+    "root@${SSH_HOST}"
+}
+
+start_worker() {
+  if is_main; then
+    systemctl start vthumb-bot
+    echo "主节点已启动"
+    return
+  fi
+  base=$(base_dir)
+  if [ -z "$base" ]; then
+    echo "这台机器还没安装节点"
+    exit 1
+  fi
+  if [ -d /etc/systemd/system ] && [ -f /etc/systemd/system/vthumb-worker.service ]; then
+    systemctl enable --now vthumb-fleet-tunnel vthumb-worker
+    echo "副节点已启动"
+    return
+  fi
+  ensure_tunnel
+  if [ -n "$(worker_pids)" ]; then
+    echo "已经在运行"
+    return
+  fi
+  if command -v termux-wake-lock >/dev/null 2>&1; then
+    termux-wake-lock || true
+  fi
+  set -a
+  # shellcheck disable=SC1091
+  . "$base/.env"
+  set +a
+  cd "$base"
+  if command -v setsid >/dev/null 2>&1; then
+    setsid nohup "$base/.venv/bin/python" -m app.worker >> "$base/worker.log" 2>&1 < /dev/null &
+  else
+    nohup "$base/.venv/bin/python" -m app.worker >> "$base/worker.log" 2>&1 < /dev/null &
+  fi
+  sleep 2
+  if [ -z "$(worker_pids)" ]; then
+    echo "副节点没能留在后台，最后几行日志："
+    tail -n 15 "$base/worker.log" 2>/dev/null || true
+    exit 1
+  fi
+  echo "副节点已启动。不要划掉 Termux。"
+}
+
+stop_worker() {
+  if is_main; then
+    systemctl stop vthumb-bot
+    echo "主节点已停止"
+    return
+  fi
+  if [ -f /etc/systemd/system/vthumb-worker.service ]; then
+    systemctl stop vthumb-worker || true
+    echo "副节点已停止"
+    return
+  fi
+  pids=$(worker_pids || true)
+  if [ -n "$pids" ]; then
+    # shellcheck disable=SC2086
+    kill $pids || true
+  fi
+  echo "副节点已停止"
+}
+
+show_status() {
+  file=$(env_file)
+  if is_main; then
+    slots=$(grep '^MAX_CONCURRENT_JOBS=' "$file" 2>/dev/null | tail -n 1 | cut -d= -f2)
+    slots=${slots:-1}
+    echo "这台是主节点，线程 $slots"
+    systemctl is-active vthumb-bot || true
+    return
+  fi
+  slots=$(grep '^FLEET_SLOTS=' "$file" 2>/dev/null | tail -n 1 | cut -d= -f2)
+  slots=${slots:-1}
+  echo "这台是副节点，线程 $slots"
+  if [ -f /etc/systemd/system/vthumb-worker.service ]; then
+    systemctl is-active vthumb-worker || true
+    return
+  fi
+  if [ -n "$(worker_pids)" ]; then
+    echo "运行中"
+  else
+    echo "已停止"
+  fi
+}
+
+set_threads() {
+  n=${1:-}
+  case $n in
+    ''|*[!0-9]*) echo "线程数量要是正整数，例如 vthumb-node threads 2"; exit 1 ;;
+  esac
+  if [ "$n" -lt 1 ]; then
+    echo "至少为 1"
+    exit 1
+  fi
+  file=$(env_file)
+  if is_main; then
+    set_env_key "$file" MAX_CONCURRENT_JOBS "$n"
+    systemctl restart vthumb-bot
+    echo "主节点线程已改为 $n"
+    return
+  fi
+  set_env_key "$file" FLEET_SLOTS "$n"
+  stop_worker
+  start_worker
+  echo "这台副节点线程已改为 $n"
+}
+
+cmd=${1:-}
+case $cmd in
+  start) start_worker ;;
+  stop) stop_worker ;;
+  status) show_status ;;
+  threads) set_threads "${2:-}" ;;
+  *) usage; exit 1 ;;
+esac

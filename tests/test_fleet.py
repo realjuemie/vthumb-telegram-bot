@@ -96,5 +96,34 @@ class QueueDispatchTests(unittest.TestCase):
         asyncio.run(check())
 
 
+class SetupScriptTests(unittest.TestCase):
+    def test_long_steps_stay_on_the_server(self) -> None:
+        import os
+        from app.fleet import node_setup_script, node_setup_script_termux
+
+        saved = {key: os.environ.get(key) for key in ("FLEET_SSH_HOST", "FLEET_SSH_PORT", "FLEET_TOKEN")}
+        os.environ["FLEET_SSH_HOST"] = "203.0.113.5"
+        os.environ["FLEET_SSH_PORT"] = "22"
+        os.environ["FLEET_TOKEN"] = "abc"
+        try:
+            text = node_setup_script("node-abc")
+            termux = node_setup_script_termux("node-abc")
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        self.assertIsNotNone(text)
+        assert text is not None
+        self.assertIn("apt-get", text)
+        self.assertNotIn("BEGIN OPENSSH", text)
+        self.assertIn("203.0.113.5", text)
+        assert termux is not None
+        self.assertIn("pkg install", termux)
+        self.assertIn("$HOME/vthumb", termux)
+        self.assertNotIn("systemctl", termux)
+
+
 if __name__ == "__main__":
     unittest.main()
