@@ -12,6 +12,14 @@ usage() {
   echo "数量是这台机器同时做几条。主服务器改的是主节点，其他机器改的是这台副节点。"
 }
 
+hint_cmds() {
+  echo "短指令："
+  echo "  vthumb-node start    启动"
+  echo "  vthumb-node stop     停止"
+  echo "  vthumb-node status   查看"
+  echo "  vthumb-node threads 2    同时做 2 条"
+}
+
 base_dir() {
   if [ -n "${TERMUX_VERSION:-}" ] && [ -f "$HOME/vthumb/node.conf" ]; then
     echo "$HOME/vthumb"
@@ -88,6 +96,7 @@ start_worker() {
   if is_main; then
     systemctl start vthumb-bot
     echo "主节点已启动"
+    hint_cmds
     return
   fi
   base=$(base_dir)
@@ -98,11 +107,13 @@ start_worker() {
   if [ -d /etc/systemd/system ] && [ -f /etc/systemd/system/vthumb-worker.service ]; then
     systemctl enable --now vthumb-fleet-tunnel vthumb-worker
     echo "副节点已启动"
+    hint_cmds
     return
   fi
   ensure_tunnel
   if [ -n "$(worker_pids)" ]; then
     echo "已经在运行"
+    hint_cmds
     return
   fi
   if command -v termux-wake-lock >/dev/null 2>&1; then
@@ -125,6 +136,7 @@ start_worker() {
     exit 1
   fi
   echo "副节点已启动。不要划掉 Termux。"
+  hint_cmds
 }
 
 stop_worker() {

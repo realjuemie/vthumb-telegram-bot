@@ -287,7 +287,11 @@ if [ -f /opt/vthumb/vthumb-node ]; then
   cp /opt/vthumb/vthumb-node /usr/local/bin/vthumb-node
   chmod 755 /usr/local/bin/vthumb-node
 fi
-echo "以后可以直接用：vthumb-node start 、 vthumb-node stop 、 vthumb-node threads 2"
+echo "以后可以直接用："
+echo "  vthumb-node start    启动"
+echo "  vthumb-node stop     停止"
+echo "  vthumb-node status   查看"
+echo "  vthumb-node threads 2    同时做 2 条"
 """
 
 
@@ -331,7 +335,11 @@ if [ -f "$HOME/vthumb/vthumb-node" ]; then
   cp "$HOME/vthumb/vthumb-node" "$PREFIX/bin/vthumb-node"
   chmod 755 "$PREFIX/bin/vthumb-node"
 fi
-echo "以后可以直接用：vthumb-node start 、 vthumb-node stop 、 vthumb-node threads 2"
+echo "以后可以直接用："
+echo "  vthumb-node start    启动"
+echo "  vthumb-node stop     停止"
+echo "  vthumb-node status   查看"
+echo "  vthumb-node threads 2    同时做 2 条"
 tail -n 20 "$HOME/vthumb/worker.log"
 """
 
