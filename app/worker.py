@@ -10,6 +10,9 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
+import sys
+import tarfile
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -21,6 +24,42 @@ from .bot import ConnectionTcpKeepalive, _install_fast_upload, _limit_borrowed_d
 from .mtproto_range import MTProtoRangeServer
 from .settings import Settings
 from .vthumb import THEME_BY_NAME, SourceInfo, create_contact_sheet
+
+
+def _get(url: str, token: str) -> bytes:
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("X-Fleet-Token", token)
+    with urllib.request.urlopen(req, timeout=60) as response:
+        return response.read()
+
+
+def _apply_update(root: Path, blob: bytes, rev: str) -> None:
+    requirements = root / "requirements.txt"
+    before = requirements.read_bytes() if requirements.is_file() else b""
+    with tarfile.open(fileobj=__import__("io").BytesIO(blob), mode="r:gz") as archive:
+        for member in archive.getmembers():
+            name = member.name
+            if member.isdir() or not name or name.startswith("/") or ".." in Path(name).parts:
+                continue
+            if not (name.startswith("app/") or name in {"requirements.txt", "vthumb-node"}):
+                continue
+            archive.extract(member, root)
+    after = requirements.read_bytes() if requirements.is_file() else b""
+    pip = root / ".venv" / "bin" / "pip"
+    if after != before and pip.is_file():
+        subprocess.check_call([str(pip), "install", "-q", "-r", str(requirements)])
+    script = root / "vthumb-node"
+    if script.is_file():
+        prefix = os.environ.get("PREFIX", "").strip()
+        dest = Path(prefix) / "bin" / "vthumb-node" if prefix else Path("/usr/local/bin/vthumb-node")
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(script, dest)
+            dest.chmod(0o755)
+        except OSError:
+            pass
+    (root / ".rev").write_text(rev + "\n")
+    os.execv(sys.executable, [sys.executable, "-m", "app.worker"])
 
 
 def _post(url: str, token: str, body: bytes, headers: dict[str, str] | None = None) -> bytes:
@@ -129,38 +168,62 @@ async def main() -> None:
 
     asyncio.create_task(beats())
 
+    inflight = 0
+
+    async def run_job(job: dict) -> None:
+        nonlocal inflight
+        parent = None
+        try:
+            path = await _render(client, media, settings, job, lambda p, b: post(p, b))
+            data = path.read_bytes()
+            parent = path.parent
+            await asyncio.to_thread(
+                post,
+                "/fleet/v1/result",
+                data,
+                {"X-Job-Id": str(job["id"])},
+            )
+        except Exception as exc:
+            await asyncio.to_thread(
+                post,
+                "/fleet/v1/result",
+                b"",
+                {"X-Job-Id": str(job["id"]), "X-Error": type(exc).__name__},
+            )
+        finally:
+            if parent is not None:
+                shutil.rmtree(parent, ignore_errors=True)
+            inflight -= 1
+
     while True:
         try:
+            if inflight >= slots:
+                await asyncio.sleep(0.4)
+                continue
             raw = await asyncio.to_thread(
                 post,
                 "/fleet/v1/poll",
                 json.dumps({"name": name, "slots": slots}).encode(),
             )
-            job = json.loads(raw.decode() or "{}").get("job")
+            payload = json.loads(raw.decode() or "{}")
+            job = payload.get("job")
+            rev = str(payload.get("rev") or "")
+            if not job and inflight == 0 and rev:
+                root = Path(__file__).resolve().parents[1]
+                stamp = root / ".rev"
+                have = stamp.read_text().strip() if stamp.is_file() else ""
+                if not have:
+                    stamp.write_text(rev + "\n")
+                elif have != rev:
+                    try:
+                        _apply_update(root, _get(base + "/fleet/v1/bundle", token), rev)
+                    except Exception as exc:
+                        print("update failed", type(exc).__name__, flush=True)
             if not job:
-                await asyncio.sleep(2)
+                await asyncio.sleep(1)
                 continue
-            try:
-                path = await _render(client, media, settings, job, lambda p, b: post(p, b))
-                data = path.read_bytes()
-                parent = path.parent
-                await asyncio.to_thread(
-                    post,
-                    "/fleet/v1/result",
-                    data,
-                    {"X-Job-Id": str(job["id"])},
-                )
-            except Exception as exc:
-                parent = None
-                await asyncio.to_thread(
-                    post,
-                    "/fleet/v1/result",
-                    b"",
-                    {"X-Job-Id": str(job["id"]), "X-Error": type(exc).__name__},
-                )
-            finally:
-                if parent is not None:
-                    shutil.rmtree(parent, ignore_errors=True)
+            inflight += 1
+            asyncio.create_task(run_job(job))
         except Exception:
             await asyncio.sleep(5)
 

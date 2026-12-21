@@ -9,15 +9,18 @@ usage() {
   echo "  vthumb-node stop"
   echo "  vthumb-node status"
   echo "  vthumb-node threads 数量"
+  echo "  vthumb-node update"
   echo "数量是这台机器同时做几条。主服务器改的是主节点，其他机器改的是这台副节点。"
+  echo "update 从主服务器拉取最新代码。主服务器更新后，空闲的副节点也会自己拉取并重启。"
 }
 
 hint_cmds() {
   echo "短指令："
-  echo "  vthumb-node start    启动"
-  echo "  vthumb-node stop     停止"
-  echo "  vthumb-node status   查看"
-  echo "  vthumb-node threads 2    同时做 2 条"
+  echo "  vthumb-node start     启动"
+  echo "  vthumb-node stop      停止"
+  echo "  vthumb-node status    查看"
+  echo "  vthumb-node threads 2     同时做 2 条"
+  echo "  vthumb-node update    拉取主服务器最新代码"
 }
 
 base_dir() {
@@ -203,11 +206,59 @@ set_threads() {
   echo "这台副节点线程已改为 $n"
 }
 
+update_code() {
+  if is_main; then
+    echo "主节点不用拉取。它就是代码所在的那台机器。"
+    exit 1
+  fi
+  base=$(base_dir)
+  if [ -z "$base" ] || [ ! -f "$base/.env" ]; then
+    echo "这台机器还没安装节点"
+    exit 1
+  fi
+  ensure_tunnel
+  set -a
+  # shellcheck disable=SC1091
+  . "$base/.env"
+  set +a
+  url=${FLEET_URL%/}
+  echo "正在拉取最新代码"
+  curl -fsS -H "X-Fleet-Token: $FLEET_TOKEN" "$url/fleet/v1/bundle" -o "$base/app.tgz"
+  tar xzf "$base/app.tgz" -C "$base"
+  rm -f "$base/app.tgz"
+  rev=$(curl -fsS -H "X-Fleet-Token: $FLEET_TOKEN" "$url/fleet/v1/version" || true)
+  if [ -n "$rev" ]; then
+    printf '%s\n' "$rev" > "$base/.rev"
+  fi
+  if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/bin" ] && [ -f "$base/vthumb-node" ]; then
+    cp "$base/vthumb-node" "$PREFIX/bin/vthumb-node"
+    chmod 755 "$PREFIX/bin/vthumb-node"
+  elif [ -f "$base/vthumb-node" ]; then
+    cp "$base/vthumb-node" /usr/local/bin/vthumb-node
+    chmod 755 /usr/local/bin/vthumb-node
+  fi
+  echo "代码已更新"
+  running=
+  if [ -n "$(worker_pids)" ]; then
+    running=1
+  fi
+  if [ -f /etc/systemd/system/vthumb-worker.service ] && [ "$(systemctl is-active vthumb-worker 2>/dev/null || true)" = "active" ]; then
+    running=1
+  fi
+  if [ -n "$running" ]; then
+    stop_worker
+    start_worker
+  else
+    hint_cmds
+  fi
+}
+
 cmd=${1:-}
 case $cmd in
   start) start_worker ;;
   stop) stop_worker ;;
   status) show_status ;;
   threads) set_threads "${2:-}" ;;
+  update) update_code ;;
   *) usage; exit 1 ;;
 esac

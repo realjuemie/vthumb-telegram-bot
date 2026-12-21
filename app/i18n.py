@@ -39,6 +39,7 @@ _STRINGS: dict[str, dict[str, str]] = {
     "cmd.announce": {"zh": "管理员：预览并发布 Markdown 公告", "en": "Admin: preview and publish an announcement"},
     "cmd.group": {"zh": "管理员：在群里授权该群使用缩略图", "en": "Admin: allow thumbnails in this group"},
     "cmd.node": {"zh": "管理员：生成一条副节点安装命令", "en": "Admin: print a command that adds a worker"},
+    "cmd.requeue": {"zh": "管理员：停止当前任务并重新排队", "en": "Admin: stop current jobs and queue them again"},
     "menu.help": {"zh": "使用说明", "en": "Help"},
     "menu.setting": {"zh": "我的设置", "en": "Settings"},
     "menu.status": {"zh": "运行状态", "en": "Status"},
@@ -202,6 +203,12 @@ _STRINGS: dict[str, dict[str, str]] = {
         "zh": "Termux 不用 root，打开后直接整段粘贴。Linux 服务器要先 sudo -i，看到 # 再粘贴。不要输入主服务器密码。手机休眠或划掉 Termux，这个节点会掉线。",
         "en": "On Termux, paste as-is; root is not required. On a Linux server, run sudo -i first. Do not type the main server password. The phone node stops if Termux is closed or the phone sleeps.",
     },
+    "requeue.done": {
+        "zh": "已停止 {count} 个任务，并重新排队。不会重复扣次数。",
+        "en": "Stopped {count} jobs and queued them again. No extra credit was used.",
+    },
+    "requeue.notice": {"zh": "已停止，正在重新排队。", "en": "Stopped. Queued again."},
+    "requeue.empty": {"zh": "现在没有正在处理或排队的任务。", "en": "Nothing is running or waiting."},
     "users.admins": {"zh": "管理员：{ids}", "en": "Admins: {ids}"},
     "users.allowed": {"zh": "授权用户：{ids}", "en": "Allowed users: {ids}"},
     "users.none": {"zh": "暂无", "en": "none"},
@@ -577,7 +584,7 @@ USER_COMMAND_KEYS = (
     "merge",
     "thumb",
 )
-ADMIN_COMMAND_KEYS = ("add", "del", "users", "guest", "bonus", "announce", "group", "node")
+ADMIN_COMMAND_KEYS = ("add", "del", "users", "guest", "bonus", "announce", "group", "node", "requeue")
 USER_MENU_KEYS = (
     ("help", "setting", "status"),
     ("info", "checkin", "ad"),

@@ -7,6 +7,7 @@ main server and the bot keeps running.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import io
 import json
@@ -30,7 +31,7 @@ class Fleet:
         self._workers: dict[str, dict] = {}
         self._jobs: dict[str, asyncio.Future] = {}
         self._progress: dict[str, object] = {}
-        self._assigned: dict[str, str] = {}
+        self._assigned: dict[str, set[str]] = {}
 
     def allowed(self, header: str | None) -> bool:
         if not self.token or not header:
@@ -52,8 +53,6 @@ class Fleet:
                     continue
                 if int(row["busy"]) >= int(row["slots"]):
                     continue
-                if name in self._assigned:
-                    continue
                 row["busy"] = int(row["busy"]) + 1
                 row["seen"] = now
                 return name
@@ -64,10 +63,6 @@ class Fleet:
             row = self._workers.get(name)
             if row is not None:
                 row["busy"] = max(0, int(row["busy"]) - 1)
-            job_id = self._assigned.pop(name, None)
-            if job_id:
-                self._jobs.pop(job_id, None)
-                self._progress.pop(job_id, None)
 
     async def handoff(self, name: str, spec: dict, progress=None, timeout: float = 900.0):
         job_id = secrets.token_hex(8)
@@ -78,9 +73,17 @@ class Fleet:
         async with self._lock:
             self._jobs[job_id] = future
             self._progress[job_id] = progress
-            self._assigned[name] = job_id
+            held = self._assigned.get(name)
+            if not isinstance(held, set):
+                held = set()
+                self._assigned[name] = held
+            held.add(job_id)
             row = self._workers.setdefault(name, {"slots": 1, "busy": 1, "seen": time.monotonic()})
-            row["spec"] = payload
+            queue = row.get("queue")
+            if not isinstance(queue, list):
+                queue = []
+                row["queue"] = queue
+            queue.append(payload)
             row["seen"] = time.monotonic()
         try:
             result = await asyncio.wait_for(future, timeout)
@@ -90,13 +93,23 @@ class Fleet:
             async with self._lock:
                 self._jobs.pop(job_id, None)
                 self._progress.pop(job_id, None)
-                if self._assigned.get(name) == job_id:
+                held = self._assigned.get(name)
+                if isinstance(held, set):
+                    held.discard(job_id)
+                    if not held:
+                        self._assigned.pop(name, None)
+                elif held == job_id:
                     self._assigned.pop(name, None)
-                    row = self._workers.get(name)
-                    if row is not None:
-                        row.pop("spec", None)
+                row = self._workers.get(name)
+                if row is not None:
+                    queued = row.get("queue")
+                    if isinstance(queued, list):
+                        row["queue"] = [item for item in queued if item.get("id") != job_id]
+                    row.pop("spec", None)
         if not isinstance(result, dict):
             return None
+        if result.get("error") == "requeue":
+            raise asyncio.CancelledError
         return result.get("path")
 
     async def sweep(self) -> None:
@@ -115,13 +128,19 @@ class Fleet:
                 if age <= limit:
                     continue
                 job_id = self._assigned.pop(name, None)
+                if isinstance(job_id, set):
+                    job_ids = list(job_id)
+                elif isinstance(job_id, str):
+                    job_ids = [job_id]
+                else:
+                    job_ids = []
                 row["busy"] = 0
+                row["queue"] = []
                 row.pop("spec", None)
-                if not job_id:
-                    continue
-                future = self._jobs.get(job_id)
-                if future is not None and not future.done():
-                    failed.append(future)
+                for held in job_ids:
+                    future = self._jobs.get(held)
+                    if future is not None and not future.done():
+                        failed.append(future)
         for future in failed:
             if not future.done():
                 future.set_result({"path": None, "error": "offline"})
@@ -130,6 +149,9 @@ class Fleet:
         await self.beat(name, slots)
         async with self._lock:
             row = self._workers.get(name) or {}
+            queue = row.get("queue")
+            if isinstance(queue, list) and queue:
+                return queue.pop(0)
             spec = row.get("spec")
             if isinstance(spec, dict):
                 row["spec"] = None
@@ -139,7 +161,14 @@ class Fleet:
     async def note_progress(self, job_id: str, stage: str, current: int, total: int) -> None:
         async with self._lock:
             progress = self._progress.get(job_id)
-            row_name = next((name for name, jid in self._assigned.items() if jid == job_id), None)
+            row_name = next(
+                (
+                    name
+                    for name, held in self._assigned.items()
+                    if held == job_id or (isinstance(held, set) and job_id in held)
+                ),
+                None,
+            )
             if row_name and row_name in self._workers:
                 self._workers[row_name]["seen"] = time.monotonic()
         if progress is not None:
@@ -155,6 +184,20 @@ class Fleet:
             return False
         future.set_result({"path": path, "error": error})
         return True
+
+    async def abort_all(self) -> int:
+        """Drop every job a worker is holding so the main queue can start them again."""
+        async with self._lock:
+            futures = [item for item in self._jobs.values() if not item.done()]
+            self._assigned.clear()
+            for row in self._workers.values():
+                row["busy"] = 0
+                row["queue"] = []
+                row["spec"] = None
+        for future in futures:
+            if not future.done():
+                future.set_result({"path": None, "error": "requeue"})
+        return len(futures)
 
     def worker_index(self, name: str) -> int:
         try:
@@ -188,6 +231,23 @@ class Fleet:
         return lines
 
 
+def bundle_rev() -> str:
+    digest = hashlib.sha256()
+    root = Path(__file__).resolve().parent
+    for path in sorted(root.glob("*.py")):
+        digest.update(path.name.encode())
+        digest.update(path.read_bytes())
+    for extra in (
+        root.parent / "requirements.txt",
+        root.parent / "scripts" / "vthumb-node",
+        root / "fonts" / "wqy-microhei.ttc",
+    ):
+        if extra.is_file():
+            digest.update(extra.name.encode())
+            digest.update(extra.read_bytes())
+    return digest.hexdigest()[:16]
+
+
 def app_bundle() -> bytes:
     buf = io.BytesIO()
     root = Path(__file__).resolve().parent
@@ -200,6 +260,9 @@ def app_bundle() -> bytes:
         ctl = root.parent / "scripts" / "vthumb-node"
         if ctl.is_file():
             archive.add(ctl, arcname="vthumb-node")
+        font = root / "fonts" / "wqy-microhei.ttc"
+        if font.is_file():
+            archive.add(font, arcname="app/fonts/wqy-microhei.ttc")
     return buf.getvalue()
 
 
@@ -291,7 +354,8 @@ echo "以后可以直接用："
 echo "  vthumb-node start    启动"
 echo "  vthumb-node stop     停止"
 echo "  vthumb-node status   查看"
-echo "  vthumb-node threads 2    同时做 2 条"
+echo "  vthumb-node threads 2     同时做 2 条"
+echo "  vthumb-node update    拉取主服务器最新代码"
 """
 
 
@@ -339,7 +403,8 @@ echo "以后可以直接用："
 echo "  vthumb-node start    启动"
 echo "  vthumb-node stop     停止"
 echo "  vthumb-node status   查看"
-echo "  vthumb-node threads 2    同时做 2 条"
+echo "  vthumb-node threads 2     同时做 2 条"
+echo "  vthumb-node update    拉取主服务器最新代码"
 tail -n 20 "$HOME/vthumb/worker.log"
 """
 
@@ -374,7 +439,7 @@ async def serve_fleet(fleet: Fleet, host: str, port: int) -> asyncio.AbstractSer
             if path == "/fleet/v1/poll":
                 data = json.loads(body.decode() or "{}")
                 job = await fleet.take_job(str(data.get("name") or "worker"), int(data.get("slots") or 1))
-                await _send(writer, 200, json.dumps({"job": job}).encode())
+                await _send(writer, 200, json.dumps({"job": job, "rev": bundle_rev()}).encode())
                 return
             if path == "/fleet/v1/beat":
                 data = json.loads(body.decode() or "{}")
@@ -403,6 +468,9 @@ async def serve_fleet(fleet: Fleet, host: str, port: int) -> asyncio.AbstractSer
                 return
             if path == "/fleet/v1/bundle":
                 await _send(writer, 200, app_bundle())
+                return
+            if path == "/fleet/v1/version":
+                await _send(writer, 200, bundle_rev().encode())
                 return
             if path == "/fleet/v1/env":
                 await _send(writer, 200, worker_env(headers.get("x-fleet-name") or "node"))

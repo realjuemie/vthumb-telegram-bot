@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from telethon import Button, TelegramClient, events, functions, types
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, RPCError
 from telethon.network.connection.tcpfull import ConnectionTcpFull
 from telethon.sessions import SQLiteSession
 
@@ -1655,6 +1655,12 @@ async def handle_command(
                 else:
                     await client.send_message(message.chat_id, script, reply_to=message.id)
                 return True
+    elif command == "requeue":
+        if not is_admin:
+            text = t(lang, "admin.only")
+        else:
+            count = await requeue_live_jobs()
+            text = t(lang, "requeue.done" if count else "requeue.empty", count=count)
     elif command == "announce":
         if not is_admin:
             text = t(lang, "admin.only")
@@ -2060,11 +2066,19 @@ async def _merge_fire(client: TelegramClient, state: dict, user_id: int) -> None
                     )
                 except FloodWaitError:
                     raise
-                except Exception:
+                except Exception as exc:
+                    if not album_was_refused(exc):
+                        logging.warning(
+                            "%s batch may already be visible (%s); not sending it again",
+                            MERGE_LOG_PREFIX,
+                            type(exc).__name__,
+                        )
+                        sent += len(batch)
+                        continue
                     plain = [_without_cover(item) for item in batch]
                     if plain == batch:
                         raise
-                    logging.warning("%s cover send failed, retrying without poster", MERGE_LOG_PREFIX)
+                    logging.warning("%s cover send rejected, retrying without poster", MERGE_LOG_PREFIX)
                     await client.send_file(
                         chat_id,
                         plain,
@@ -2895,6 +2909,14 @@ def _source_file_media(message: Any):
     )
 
 
+def album_was_refused(exc: BaseException) -> bool:
+    """Telegram rejected the request, so a second send will not duplicate it."""
+    return isinstance(exc, RPCError) and not isinstance(exc, FloodWaitError)
+
+
+_ALBUM_MAYBE = object()
+
+
 async def _send_finished_album(
     client: TelegramClient,
     chat_id: int,
@@ -2915,44 +2937,65 @@ async def _send_finished_album(
         if progress is not None:
             progress.report("pack" if as_files else "pack_media", current, total)
 
-    attempts = [True] if as_files else [False, True]
     covered = None
     if not as_files:
         with contextlib.suppress(Exception):
             covered = await _video_input_media(client, chat_id, source_msg)
-    for force_document in attempts:
-        second = source_file if force_document else (covered or source_msg)
-        if force_document:
-            second = source_file
+
+    async def _once(second, force_document: bool):
+        return await client.send_file(
+            chat_id,
+            [str(sheet_path), second],
+            force_document=force_document,
+            reply_to=reply_to,
+            caption=caption,
+            progress_callback=_on_upload,
+        )
+
+    try:
+        if not as_files and covered is not None:
+            try:
+                return await _once(covered, False)
+            except FloodWaitError:
+                raise
+            except Exception as exc:
+                if not album_was_refused(exc):
+                    logging.warning(
+                        "finished album may already be in the chat (%s); not sending it again",
+                        type(exc).__name__,
+                    )
+                    return _ALBUM_MAYBE
+                logging.warning("finished album cover rejected (%s)", type(exc).__name__)
         try:
-            return await client.send_file(
-                chat_id,
-                [str(sheet_path), second],
-                force_document=force_document,
-                reply_to=reply_to,
-                caption=caption,
-                progress_callback=_on_upload,
-            )
+            return await _once(source_file if as_files else source_msg, as_files)
         except FloodWaitError:
             raise
         except Exception as exc:
-            if covered is not None and not force_document:
-                covered = None
-                try:
-                    return await client.send_file(
-                        chat_id,
-                        [str(sheet_path), source_msg],
-                        force_document=False,
-                        reply_to=reply_to,
-                        caption=caption,
-                        progress_callback=_on_upload,
-                    )
-                except FloodWaitError:
-                    raise
-                except Exception as retry_exc:
-                    logging.warning("finished album without cover failed: %s", retry_exc)
-            logging.warning("finished album failed force_document=%s: %s", force_document, exc)
-    return None
+            if not album_was_refused(exc):
+                logging.warning(
+                    "finished album may already be in the chat (%s); not sending it again",
+                    type(exc).__name__,
+                )
+                return _ALBUM_MAYBE
+            if as_files:
+                logging.warning("finished album failed (%s)", type(exc).__name__)
+                return None
+            logging.warning("finished album rejected, sending as files (%s)", type(exc).__name__)
+            try:
+                return await _once(source_file, True)
+            except FloodWaitError:
+                raise
+            except Exception as exc2:
+                if album_was_refused(exc2):
+                    logging.warning("finished file album rejected (%s)", type(exc2).__name__)
+                    return None
+                logging.warning(
+                    "finished file album may already be in the chat (%s); not sending it again",
+                    type(exc2).__name__,
+                )
+                return _ALBUM_MAYBE
+    except FloodWaitError:
+        raise
 
 
 async def _send_pack_album(
@@ -3643,7 +3686,7 @@ QUEUE_BATCH_QUIET = 2.0
 
 
 class QueueTicket:
-    __slots__ = ("client", "chat_id", "filename", "status_id", "last_ahead", "runner")
+    __slots__ = ("client", "chat_id", "filename", "status_id", "last_ahead", "runner", "held")
 
     def __init__(self, client: TelegramClient, chat_id: int, filename: str) -> None:
         self.client = client
@@ -3652,6 +3695,7 @@ class QueueTicket:
         self.status_id: int | None = None
         self.last_ahead: int | None = None
         self.runner = "local"
+        self.held = False
 
 
 class JobQueue:
@@ -3695,41 +3739,52 @@ class JobQueue:
                 self._bump_batch_locked(chat_id, client, reply_to, quote_top_id, peer, lang)
         if ahead > 0:
             self._arm_batch(chat_id)
-        while True:
-            remote = None
-            async with self._lock:
-                if self._waiters and self._waiters[0] is ticket and self._running < self.concurrency:
-                    self._waiters.pop(0)
-                    self._running += 1
-                    ticket.runner = "local"
-                    if ahead > 0:
-                        self._drop_batch_locked(chat_id)
-                    self._cond.notify_all()
-                    break
-                waiting_for_worker = bool(self._waiters and self._waiters[0] is ticket)
-            if waiting_for_worker and _fleet is not None:
-                remote = await _fleet.try_reserve()
-            if remote:
+        try:
+            while True:
+                remote = None
                 async with self._lock:
-                    if self._waiters and self._waiters[0] is ticket and self._running >= self.concurrency:
+                    if self._waiters and self._waiters[0] is ticket and self._running < self.concurrency:
                         self._waiters.pop(0)
-                        self._remote += 1
-                        ticket.runner = remote
+                        self._running += 1
+                        ticket.runner = "local"
+                        ticket.held = True
                         if ahead > 0:
                             self._drop_batch_locked(chat_id)
                         self._cond.notify_all()
-                        remote = None
                         break
-                if _fleet is not None:
-                    await _fleet.release(remote)
-                continue
-            async with self._lock:
-                is_head = bool(self._waiters and self._waiters[0] is ticket)
-                local_busy = self._running >= self.concurrency
-                if not is_head or not local_busy:
-                    await self._cond.wait()
+                    waiting_for_worker = bool(self._waiters and self._waiters[0] is ticket)
+                if waiting_for_worker and _fleet is not None:
+                    remote = await _fleet.try_reserve()
+                if remote:
+                    async with self._lock:
+                        if self._waiters and self._waiters[0] is ticket and self._running >= self.concurrency:
+                            self._waiters.pop(0)
+                            self._remote += 1
+                            ticket.runner = remote
+                            ticket.held = True
+                            if ahead > 0:
+                                self._drop_batch_locked(chat_id)
+                            self._cond.notify_all()
+                            remote = None
+                            break
+                    if _fleet is not None:
+                        await _fleet.release(remote)
                     continue
-                await self._cond.wait()
+                async with self._lock:
+                    is_head = bool(self._waiters and self._waiters[0] is ticket)
+                    local_busy = self._running >= self.concurrency
+                    if not is_head or not local_busy:
+                        await self._cond.wait()
+                        continue
+                    await self._cond.wait()
+        finally:
+            if not ticket.held:
+                async with self._lock:
+                    if ticket in self._waiters:
+                        self._waiters.remove(ticket)
+                        if ahead > 0:
+                            self._drop_batch_locked(chat_id)
+                    self._cond.notify_all()
         if ahead > 0:
             self._arm_batch(chat_id)
         return ticket
@@ -3849,6 +3904,7 @@ class JobQueue:
         async with self._lock:
             if name != "local":
                 self._remote = max(0, self._remote - 1)
+            ticket.held = False
             ticket.runner = "local"
             self._cond.notify_all()
         while True:
@@ -3856,11 +3912,14 @@ class JobQueue:
                 if self._running < self.concurrency:
                     self._running += 1
                     ticket.runner = "local"
+                    ticket.held = True
                     self._cond.notify_all()
                     return
                 await self._cond.wait()
 
     async def leave(self, ticket: QueueTicket | None = None) -> None:
+        if ticket is not None and not ticket.held:
+            return
         remote_name = None
         async with self._lock:
             if ticket is not None and ticket.runner != "local":
@@ -3868,6 +3927,8 @@ class JobQueue:
                 remote_name = ticket.runner
             else:
                 self._running = max(0, self._running - 1)
+            if ticket is not None:
+                ticket.held = False
             self._cond.notify_all()
         if remote_name and _fleet is not None:
             await _fleet.release(remote_name)
@@ -4168,6 +4229,37 @@ def _dropped_before_any_bytes(exc: BaseException, fetched: int, failure: BaseExc
     return isinstance(exc, (ConnectionError, TimeoutError, OSError))
 
 
+_live_jobs: dict[int, tuple[asyncio.Task, dict]] = {}
+
+
+def _track_job(spec: dict) -> None:
+    task = asyncio.current_task()
+    if task is None:
+        return
+    key = id(task)
+    _live_jobs[key] = (task, spec)
+    task.add_done_callback(lambda done, job_key=key: _live_jobs.pop(job_key, None))
+
+
+async def requeue_live_jobs() -> int:
+    """Stop every running or waiting sheet and run it again. Credits stay spent."""
+    chosen = [(task, spec) for task, spec in _live_jobs.values() if not task.done()]
+    for task, _spec in chosen:
+        task.cancel()
+    if _fleet is not None:
+        await _fleet.abort_all()
+    if chosen:
+        await asyncio.wait([task for task, _spec in chosen], timeout=20)
+    restarted = 0
+    for task, spec in chosen:
+        if task.cancelled() or (task.done() and task.exception() is not None):
+            new = asyncio.create_task(process_message(**spec))
+            _live_jobs[id(new)] = (new, spec)
+            new.add_done_callback(lambda done, job_key=id(new): _live_jobs.pop(job_key, None))
+            restarted += 1
+    return restarted
+
+
 async def process_message(
     client: TelegramClient,
     media_server: MTProtoRangeServer,
@@ -4201,6 +4293,26 @@ async def process_message(
             buttons=menu,
         )
         return
+    _track_job({
+        "client": client,
+        "media_server": media_server,
+        "settings": settings,
+        "preferences": preferences,
+        "queue": queue,
+        "message": message,
+        "access": access,
+        "forward": forward,
+        "task_log": task_log,
+        "preference_user_id": preference_user_id,
+        "offer_pack": offer_pack,
+        "quote_msg_id": quote_msg_id,
+        "quote_top_id": quote_top_id,
+        "command_msg_id": command_msg_id,
+        "header_msg_id": header_msg_id,
+        "mention_user_id": mention_user_id,
+        "mention_label": mention_label,
+        "cleanup_msg_ids": cleanup_msg_ids,
+    })
 
     filename = video.get("file_name") or "telegram-video.mp4"
     pref_id = preference_user_id if preference_user_id is not None else message.sender_id
@@ -4372,7 +4484,9 @@ async def process_message(
                         caption=caption_name,
                         progress=progress,
                     )
-                if sent is None:
+                if sent is _ALBUM_MAYBE:
+                    sent = None
+                elif sent is None:
                     sent = await client.send_file(
                         chat_id,
                         str(send_path),
@@ -4407,6 +4521,11 @@ async def process_message(
                     requester_id=preference_user_id,
                     requester_label=mention_label,
                 )
+        except asyncio.CancelledError:
+            if progress is not None:
+                with contextlib.suppress(Exception):
+                    await progress.finish(t(sheet_lang, "requeue.notice"))
+            raise
         except Exception as exc:
             if range_key:
                 exc = media_server.failure(range_key) or exc

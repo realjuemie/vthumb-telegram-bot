@@ -1122,16 +1122,30 @@ def fill_translucent_rect(
 
 
 def load_font(size: int, *, bold: bool) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    bundled = Path(__file__).resolve().parent / "fonts" / "wqy-microhei.ttc"
+    if bundled.is_file():
+        return ImageFont.truetype(str(bundled), size=size)
+    prefix = os.environ.get("PREFIX", "").strip()
     candidates = [
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/system/fonts/NotoSansCJK-Regular.ttc",
+        "/system/fonts/NotoSansCJK-Bold.ttc",
+        "/system/fonts/NotoSansSC-Regular.otf",
+        "/product/fonts/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "C:/Windows/Fonts/msyhbd.ttc",
         "C:/Windows/Fonts/msyh.ttc",
     ]
+    if prefix:
+        candidates.extend([
+            f"{prefix}/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            f"{prefix}/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            f"{prefix}/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        ])
     if not bold:
-        candidates = [p.replace("Bold", "Regular").replace("msyhbd", "msyh") for p in candidates]
+        candidates = [path.replace("Bold", "Regular").replace("msyhbd", "msyh") for path in candidates]
     for path in candidates:
         if os.path.exists(path):
             return ImageFont.truetype(path, size=size)
