@@ -200,8 +200,8 @@ _STRINGS: dict[str, dict[str, str]] = {
     "node.private": {"zh": "请在私聊里获取安装命令。", "en": "Ask for the install command in a private chat."},
     "node.unavailable": {"zh": "主服务器还没准备好安装命令。", "en": "The main server is not ready to mint a node command."},
     "node.hint": {
-        "zh": "Termux 不用 root，打开后直接整段粘贴。Linux 服务器要先 sudo -i，看到 # 再粘贴。不要输入主服务器密码。手机休眠或划掉 Termux，这个节点会掉线。",
-        "en": "On Termux, paste as-is; root is not required. On a Linux server, run sudo -i first. Do not type the main server password. The phone node stops if Termux is closed or the phone sleeps.",
+        "zh": "现在是一行。NAS 和普通用户直接粘贴，不用 root。手机打开 Termux 后直接粘贴。不要输入主服务器密码。手机休眠或划掉 Termux，这个节点会掉线。",
+        "en": "It is one line. On a NAS or as a normal user, paste it as-is. On Termux, paste it as-is. Do not type the main server password. The phone node stops if Termux is closed or the phone sleeps.",
     },
     "requeue.done": {
         "zh": "已停止 {count} 个任务，并重新排队。不会重复扣次数。",

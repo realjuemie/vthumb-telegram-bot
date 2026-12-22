@@ -28,6 +28,10 @@ base_dir() {
     echo "$HOME/vthumb"
     return
   fi
+  if [ -f "$HOME/vthumb/node.conf" ]; then
+    echo "$HOME/vthumb"
+    return
+  fi
   if [ -f /opt/vthumb/node.conf ]; then
     echo /opt/vthumb
     return
@@ -40,6 +44,7 @@ base_dir() {
 }
 
 is_main() {
+  [ -f "$HOME/vthumb/node.conf" ] && return 1
   [ -d /opt/vthumb-bot ] && [ ! -f /opt/vthumb/node.conf ] && [ -z "${TERMUX_VERSION:-}" ]
 }
 

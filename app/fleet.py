@@ -296,6 +296,12 @@ apt-get update -qq
 apt-get install -y -qq ffmpeg python3-venv python3-pip openssh-client ca-certificates curl
 mkdir -p /root/.ssh /opt/vthumb/data
 test -s /root/.ssh/vthumb_node
+cat > /opt/vthumb/node.conf << EOF
+ROLE=worker
+KEYFILE=/root/.ssh/vthumb_node
+SSH_HOST={host}
+SSH_PORT={port}
+EOF
 cat > /etc/systemd/system/vthumb-fleet-tunnel.service << 'UNIT'
 [Unit]
 Description=Thumbnail worker tunnel
@@ -359,14 +365,69 @@ echo "  vthumb-node update    拉取主服务器最新代码"
 """
 
 
-def node_setup_script_termux(name: str) -> str | None:
-    """Install into the Termux home directory. No root and no systemd."""
+def node_setup_script_user(name: str) -> str | None:
+    """Install into the home directory. No root and no apt. For a NAS."""
+    host = os.getenv("FLEET_SSH_HOST", "").strip()
+    port = os.getenv("FLEET_SSH_PORT", "").strip()
     token = os.getenv("FLEET_TOKEN", "").strip()
-    if not token:
+    if not host or not port.isdigit() or not token:
         return None
     safe = re.sub(r"[^A-Za-z0-9_-]", "", name)[:32] or "node"
     return f"""set -e
-mkdir -p "$HOME/vthumb/data"
+command -v ffmpeg >/dev/null || {{ echo '这台机器没有 ffmpeg'; exit 1; }}
+command -v python3 >/dev/null || {{ echo '这台机器没有 python3'; exit 1; }}
+mkdir -p "$HOME/vthumb/data" "$HOME/.ssh" "$HOME/.local/bin"
+cat > "$HOME/vthumb/node.conf" << EOF
+ROLE=worker
+KEYFILE=$HOME/.ssh/vthumb_node
+SSH_HOST={host}
+SSH_PORT={port}
+EOF
+curl -fsS -H "X-Fleet-Token: {token}" -H "X-Fleet-Name: {safe}" http://127.0.0.1:8792/fleet/v1/env -o "$HOME/vthumb/.env"
+echo "ACCESS_FILE=$HOME/vthumb/data/access.json" >> "$HOME/vthumb/.env"
+curl -fsS -H "X-Fleet-Token: {token}" http://127.0.0.1:8792/fleet/v1/bundle -o "$HOME/vthumb/app.tgz"
+rm -rf "$HOME/vthumb/app"
+tar xzf "$HOME/vthumb/app.tgz" -C "$HOME/vthumb"
+rm -f "$HOME/vthumb/app.tgz"
+python3 -m venv "$HOME/vthumb/.venv"
+"$HOME/vthumb/.venv/bin/pip" install -q -r "$HOME/vthumb/requirements.txt"
+set -a
+. "$HOME/vthumb/.env"
+set +a
+cd "$HOME/vthumb"
+if command -v setsid >/dev/null 2>&1; then
+  setsid nohup "$HOME/vthumb/.venv/bin/python" -m app.worker >> "$HOME/vthumb/worker.log" 2>&1 < /dev/null &
+else
+  nohup "$HOME/vthumb/.venv/bin/python" -m app.worker >> "$HOME/vthumb/worker.log" 2>&1 < /dev/null &
+fi
+disown || true
+if [ -f "$HOME/vthumb/vthumb-node" ]; then
+  cp "$HOME/vthumb/vthumb-node" "$HOME/.local/bin/vthumb-node"
+  chmod 755 "$HOME/.local/bin/vthumb-node"
+fi
+sleep 2
+echo "安装结束。NAS 不用 root。"
+echo "命令：$HOME/.local/bin/vthumb-node status"
+tail -n 15 "$HOME/vthumb/worker.log"
+"""
+
+
+def node_setup_script_termux(name: str) -> str | None:
+    """Install into the Termux home directory. No root and no systemd."""
+    host = os.getenv("FLEET_SSH_HOST", "").strip()
+    port = os.getenv("FLEET_SSH_PORT", "").strip()
+    token = os.getenv("FLEET_TOKEN", "").strip()
+    if not host or not port.isdigit() or not token:
+        return None
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", name)[:32] or "node"
+    return f"""set -e
+mkdir -p "$HOME/vthumb/data" "$HOME/.ssh"
+cat > "$HOME/vthumb/node.conf" << EOF
+ROLE=worker
+KEYFILE=$HOME/.ssh/vthumb_node
+SSH_HOST={host}
+SSH_PORT={port}
+EOF
 curl -fsS -H "X-Fleet-Token: {token}" -H "X-Fleet-Name: {safe}" http://127.0.0.1:8792/fleet/v1/env -o "$HOME/vthumb/.env"
 echo "ACCESS_FILE=$HOME/vthumb/data/access.json" >> "$HOME/vthumb/.env"
 curl -fsS -H "X-Fleet-Token: {token}" http://127.0.0.1:8792/fleet/v1/bundle -o "$HOME/vthumb/app.tgz"
@@ -479,6 +540,8 @@ async def serve_fleet(fleet: Fleet, host: str, port: int) -> asyncio.AbstractSer
                 kind = (headers.get("x-fleet-os") or "").lower()
                 if kind == "termux":
                     script = node_setup_script_termux(headers.get("x-fleet-name") or "node")
+                elif kind == "user":
+                    script = node_setup_script_user(headers.get("x-fleet-name") or "node")
                 else:
                     script = node_setup_script(headers.get("x-fleet-name") or "node")
                 await _send(writer, 200 if script else 404, (script or "no").encode())

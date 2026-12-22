@@ -2937,11 +2937,6 @@ async def _send_finished_album(
         if progress is not None:
             progress.report("pack" if as_files else "pack_media", current, total)
 
-    covered = None
-    if not as_files:
-        with contextlib.suppress(Exception):
-            covered = await _video_input_media(client, chat_id, source_msg)
-
     async def _once(second, force_document: bool):
         return await client.send_file(
             chat_id,
@@ -2953,49 +2948,33 @@ async def _send_finished_album(
         )
 
     try:
-        if not as_files and covered is not None:
-            try:
-                return await _once(covered, False)
-            except FloodWaitError:
-                raise
-            except Exception as exc:
-                if not album_was_refused(exc):
-                    logging.warning(
-                        "finished album may already be in the chat (%s); not sending it again",
-                        type(exc).__name__,
-                    )
-                    return _ALBUM_MAYBE
-                logging.warning("finished album cover rejected (%s)", type(exc).__name__)
-        try:
-            return await _once(source_file if as_files else source_msg, as_files)
-        except FloodWaitError:
-            raise
-        except Exception as exc:
-            if not album_was_refused(exc):
-                logging.warning(
-                    "finished album may already be in the chat (%s); not sending it again",
-                    type(exc).__name__,
-                )
-                return _ALBUM_MAYBE
-            if as_files:
-                logging.warning("finished album failed (%s)", type(exc).__name__)
-                return None
-            logging.warning("finished album rejected, sending as files (%s)", type(exc).__name__)
-            try:
-                return await _once(source_file, True)
-            except FloodWaitError:
-                raise
-            except Exception as exc2:
-                if album_was_refused(exc2):
-                    logging.warning("finished file album rejected (%s)", type(exc2).__name__)
-                    return None
-                logging.warning(
-                    "finished file album may already be in the chat (%s); not sending it again",
-                    type(exc2).__name__,
-                )
-                return _ALBUM_MAYBE
+        return await _once(source_file if as_files else source_msg, as_files)
     except FloodWaitError:
         raise
+    except Exception as exc:
+        if not album_was_refused(exc) or as_files:
+            if album_was_refused(exc):
+                logging.warning("finished album failed (%s)", type(exc).__name__)
+                return None
+            logging.warning(
+                "finished album may already be in the chat (%s); not sending it again",
+                type(exc).__name__,
+            )
+            return _ALBUM_MAYBE
+        logging.warning("finished album rejected, sending as files (%s)", type(exc).__name__)
+        try:
+            return await _once(source_file, True)
+        except FloodWaitError:
+            raise
+        except Exception as exc2:
+            if album_was_refused(exc2):
+                logging.warning("finished file album rejected (%s)", type(exc2).__name__)
+                return None
+            logging.warning(
+                "finished file album may already be in the chat (%s); not sending it again",
+                type(exc2).__name__,
+            )
+            return _ALBUM_MAYBE
 
 
 async def _send_pack_album(
@@ -3628,50 +3607,24 @@ def build_node_script() -> str | None:
             handle.write(f'restrict,port-forwarding,permitopen="127.0.0.1:8792" {public}\n')
         auth.chmod(0o600)
     blob = base64.b64encode((private.strip() + "\n").encode()).decode()
-    wrapped = "\n".join(blob[i:i + 64] for i in range(0, len(blob), 64))
     return (
-        "set -e\n"
-        "if [ -n \"$TERMUX_VERSION\" ]; then\n"
-        "  pkg update -y\n"
-        "  pkg uninstall -y ffmpeg >/dev/null 2>&1 || true\n"
-        "  pkg install -y libplacebo\n"
-        "  pkg upgrade -y\n"
-        "  pkg install -y openssh python ffmpeg curl || true\n"
-        "  if ! command -v ffmpeg >/dev/null 2>&1; then echo 'ffmpeg 没装好。请先在 Termux 执行 pkg upgrade，完成后再粘贴。'; exit 1; fi\n"
-        "  echo 'ffmpeg 已就绪，继续连接。'\n"
-        "  KEYFILE=\"$HOME/.ssh/vthumb_node\"\n"
-        "  BASE=\"$HOME/vthumb\"\n"
-        "  OS=termux\n"
-        "else\n"
-        "  if [ \"$(id -u)\" != 0 ]; then echo '请先输入 sudo -i ，看到 # 后再粘贴'; exit 1; fi\n"
-        "  KEYFILE=/root/.ssh/vthumb_node\n"
-        "  BASE=/opt/vthumb\n"
-        "  OS=linux\n"
-        "fi\n"
-        "umask 077\n"
-        "mkdir -p \"${KEYFILE%/*}\" \"$BASE\"\n"
-        "cat > \"$BASE/node.conf\" << EOF\n"
-        "ROLE=worker\n"
-        "KEYFILE=$KEYFILE\n"
-        f"SSH_HOST={host}\n"
-        f"SSH_PORT={port}\n"
-        "EOF\n"
-        "base64 -d > \"$KEYFILE\" << 'KEY'\n"
-        f"{wrapped}\n"
-        "KEY\n"
-        "chmod 600 \"$KEYFILE\"\n"
-        "test -s \"$KEYFILE\"\n"
-        "ssh -i \"$KEYFILE\" -p "
-        f"{port} -f -N "
+        "umask 077; "
+        "if [ -n \"$TERMUX_VERSION\" ]; then "
+        "pkg install -y openssh curl >/dev/null 2>&1 || true; "
+        "OS=termux; K=\"$HOME/.ssh/vthumb_node\"; "
+        "elif [ \"$(id -u)\" = 0 ]; then OS=linux; K=/root/.ssh/vthumb_node; "
+        "else OS=user; K=\"$HOME/.ssh/vthumb_node\"; fi; "
+        "mkdir -p \"${K%/*}\"; "
+        f"printf %s {blob} | base64 -d > \"$K\"; chmod 600 \"$K\"; "
+        f"ssh -i \"$K\" -p {port} -f -N "
         "-L 127.0.0.1:8792:127.0.0.1:8792 "
         "-o BatchMode=yes -o IdentitiesOnly=yes -o PreferredAuthentications=publickey "
         "-o ExitOnForwardFailure=yes -o ServerAliveInterval=15 "
         "-o StrictHostKeyChecking=accept-new "
         "-o UserKnownHostsFile=\"$HOME/.ssh/known_hosts_vthumb\" "
-        f"root@{host}\n"
-        f"curl -fsS -H 'X-Fleet-Token: {token}' -H 'X-Fleet-Name: {name}' -H \"X-Fleet-Os: $OS\" "
-        "http://127.0.0.1:8792/fleet/v1/setup | bash\n"
-        "set +e\n"
+        f"root@{host} && "
+        f"curl -fsS -H 'X-Fleet-Token: {token}' -H 'X-Fleet-Name: {name}' "
+        "-H \"X-Fleet-Os: $OS\" http://127.0.0.1:8792/fleet/v1/setup | bash"
     )
 
 
