@@ -1103,11 +1103,11 @@ def setting_text(
     code = normalize_lang(lang)
     state = t(code, "wm.on") if watermark_on else t(code, "wm.off")
     text = (
-        t(code, "setting.title") + "\n"
-        + t(code, "setting.layout", preset=preset_label(preset.count, preset.cols, preset.rows, code)) + "\n"
-        + t(code, "setting.delivery", delivery=delivery_label(delivery, code), pack=pack_label(pack, code)) + "\n"
-        + t(code, "setting.theme", theme=theme_label(theme, code)) + "\n"
-        + t(code, "setting.lang", language=LANG_LABELS[code]) + "\n"
+        t(code, "setting.title") + "\n\n"
+        + t(code, "setting.layout", preset=preset_label(preset.count, preset.cols, preset.rows, code)) + "\n\n"
+        + t(code, "setting.delivery", delivery=delivery_label(delivery, code), pack=pack_label(pack, code)) + "\n\n"
+        + t(code, "setting.theme", theme=theme_label(theme, code)) + "\n\n"
+        + t(code, "setting.lang", language=LANG_LABELS[code]) + "\n\n"
         + t(code, "setting.watermark", state=state)
     )
     if watermark_note:
@@ -1250,6 +1250,19 @@ def _button_style(data: bytes, text: str) -> str | None:
     return None
 
 
+def _rows_use_color(rows) -> bool:
+    for row in rows or []:
+        for button in row:
+            inner = getattr(button, "button", button)
+            data = getattr(inner, "data", b"") or b""
+            if isinstance(data, str):
+                data = data.encode()
+            text = getattr(inner, "text", "") or ""
+            if _button_style(data, text):
+                return True
+    return False
+
+
 def inline_keyboard_payload(rows) -> dict:
     keyboard = []
     for row in rows or []:
@@ -1309,8 +1322,11 @@ async def show_colored_settings(chat_id: int, text: str, rows, *, message_id: in
     """Send or edit the settings keyboard in one call, colors included.
 
     A Telethon edit cannot carry button color, so doing that first and painting
-    after makes every switch flash back to the default gray.
+    after makes every switch flash back to the default gray. When no button
+    asks for a color, skip this HTTP call and let Telethon send it.
     """
+    if not _rows_use_color(rows):
+        return False
     payload = {
         "chat_id": int(chat_id),
         "text": text,
@@ -1325,7 +1341,7 @@ async def show_colored_settings(chat_id: int, text: str, rows, *, message_id: in
 
 
 async def paint_inline_styles(chat_id: int, message_id: int, rows) -> None:
-    if not rows or not message_id:
+    if not rows or not message_id or not _rows_use_color(rows):
         return
     await _bot_api("editMessageReplyMarkup", {
         "chat_id": int(chat_id),
@@ -1430,7 +1446,7 @@ async def handle_command(
         )
         return True
 
-    if command in {"start", "setting"} and _is_private_message(message) and user_id is not None:
+    if command == "start" and _is_private_message(message) and user_id is not None:
         await sync_user_commands(client, user_id, lang, is_admin=is_admin, ads_enabled=SHOW_AD_BUTTON)
 
     if command == "start":

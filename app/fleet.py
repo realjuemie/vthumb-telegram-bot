@@ -38,12 +38,15 @@ class Fleet:
             return False
         return hmac.compare_digest(self.token, header.strip())
 
-    async def beat(self, name: str, slots: int) -> None:
+    async def beat(self, name: str, slots: int, device: str = "") -> None:
         now = time.monotonic()
+        label = " ".join(str(device or "").split())[:40]
         async with self._lock:
             row = self._workers.setdefault(name, {"slots": 1, "busy": 0, "seen": now})
             row["slots"] = max(1, int(slots))
             row["seen"] = now
+            if label:
+                row["device"] = label
 
     async def try_reserve(self) -> str | None:
         now = time.monotonic()
@@ -145,8 +148,8 @@ class Fleet:
             if not future.done():
                 future.set_result({"path": None, "error": "offline"})
 
-    async def take_job(self, name: str, slots: int) -> dict | None:
-        await self.beat(name, slots)
+    async def take_job(self, name: str, slots: int, device: str = "") -> dict | None:
+        await self.beat(name, slots, device)
         async with self._lock:
             row = self._workers.get(name) or {}
             queue = row.get("queue")
@@ -212,7 +215,7 @@ class Fleet:
         now = time.monotonic()
         async with self._lock:
             rows = list(self._workers.items())
-        lines = ["服务器：", "· 主节点 在线 · " + ("处理中" if local_busy else "空闲")]
+        lines = ["节点", "", "· 主节点 · " + ("处理中" if local_busy else "空闲")]
         fresh = False
         for index, (name, row) in enumerate(rows, start=1):
             age = now - float(row["seen"])
@@ -225,7 +228,11 @@ class Fleet:
                 state = "处理中"
             else:
                 state = "空闲"
-            lines.append(f"· 副节点 {index} {state} · 线程 {int(row['slots'])}")
+            device = str(row.get("device") or "").strip()
+            title = f"副节点 {index}"
+            if device:
+                title += f" · {device}"
+            lines.append(f"· {title} {state} · 线程 {int(row['slots'])}")
         if not fresh:
             lines.append("· 副服务器 无")
         return lines
@@ -314,6 +321,9 @@ RestartSec=3
 WantedBy=multi-user.target
 UNIT
 curl -fsS -H "X-Fleet-Token: {token}" -H "X-Fleet-Name: {safe}" http://127.0.0.1:8792/fleet/v1/env -o /opt/vthumb/.env
+device=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
+device=$(printf '%s' "$device" | tr -cd 'A-Za-z0-9._ -' | cut -c1-40)
+if [ -n "$device" ]; then echo "FLEET_DEVICE=$device" >> /opt/vthumb/.env; fi
 curl -fsS -H "X-Fleet-Token: {token}" http://127.0.0.1:8792/fleet/v1/bundle -o /tmp/vthumb-app.tgz
 rm -rf /opt/vthumb/app
 tar xzf /tmp/vthumb-app.tgz -C /opt/vthumb
@@ -385,28 +395,22 @@ SSH_PORT={port}
 EOF
 curl -fsS -H "X-Fleet-Token: {token}" -H "X-Fleet-Name: {safe}" http://127.0.0.1:8792/fleet/v1/env -o "$HOME/vthumb/.env"
 echo "ACCESS_FILE=$HOME/vthumb/data/access.json" >> "$HOME/vthumb/.env"
+device=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
+device=$(printf '%s' "$device" | tr -cd 'A-Za-z0-9._ -' | cut -c1-40)
+if [ -n "$device" ]; then echo "FLEET_DEVICE=$device" >> "$HOME/vthumb/.env"; fi
 curl -fsS -H "X-Fleet-Token: {token}" http://127.0.0.1:8792/fleet/v1/bundle -o "$HOME/vthumb/app.tgz"
 rm -rf "$HOME/vthumb/app"
 tar xzf "$HOME/vthumb/app.tgz" -C "$HOME/vthumb"
 rm -f "$HOME/vthumb/app.tgz"
 python3 -m venv "$HOME/vthumb/.venv"
 "$HOME/vthumb/.venv/bin/pip" install -q -r "$HOME/vthumb/requirements.txt"
-set -a
-. "$HOME/vthumb/.env"
-set +a
-cd "$HOME/vthumb"
-if command -v setsid >/dev/null 2>&1; then
-  setsid nohup "$HOME/vthumb/.venv/bin/python" -m app.worker >> "$HOME/vthumb/worker.log" 2>&1 < /dev/null &
-else
-  nohup "$HOME/vthumb/.venv/bin/python" -m app.worker >> "$HOME/vthumb/worker.log" 2>&1 < /dev/null &
-fi
-disown || true
+chmod 755 "$HOME/vthumb/vthumb-node"
 if [ -f "$HOME/vthumb/vthumb-node" ]; then
   cp "$HOME/vthumb/vthumb-node" "$HOME/.local/bin/vthumb-node"
   chmod 755 "$HOME/.local/bin/vthumb-node"
 fi
-sleep 2
-echo "安装结束。NAS 不用 root。"
+"$HOME/vthumb/vthumb-node" start
+echo "安装结束。NAS 不用 root。进程掉了会自己拉起来。"
 echo "命令：$HOME/.local/bin/vthumb-node status"
 tail -n 15 "$HOME/vthumb/worker.log"
 """
@@ -430,6 +434,11 @@ SSH_PORT={port}
 EOF
 curl -fsS -H "X-Fleet-Token: {token}" -H "X-Fleet-Name: {safe}" http://127.0.0.1:8792/fleet/v1/env -o "$HOME/vthumb/.env"
 echo "ACCESS_FILE=$HOME/vthumb/data/access.json" >> "$HOME/vthumb/.env"
+device=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
+model=$(getprop ro.product.model 2>/dev/null || true)
+if [ -n "$model" ]; then device=$model; fi
+device=$(printf '%s' "$device" | tr -cd 'A-Za-z0-9._ -' | cut -c1-40)
+if [ -n "$device" ]; then echo "FLEET_DEVICE=$device" >> "$HOME/vthumb/.env"; fi
 curl -fsS -H "X-Fleet-Token: {token}" http://127.0.0.1:8792/fleet/v1/bundle -o "$HOME/vthumb/app.tgz"
 rm -rf "$HOME/vthumb/app"
 tar xzf "$HOME/vthumb/app.tgz" -C "$HOME/vthumb"
@@ -440,26 +449,14 @@ pkg upgrade -y
 pkg install -y python libjpeg-turbo libpng zlib
 python -m venv "$HOME/vthumb/.venv"
 "$HOME/vthumb/.venv/bin/pip" install -q -r "$HOME/vthumb/requirements.txt"
-if command -v termux-wake-lock >/dev/null 2>&1; then termux-wake-lock || true; fi
-set -a
-. "$HOME/vthumb/.env"
-set +a
-cd "$HOME/vthumb"
-if command -v setsid >/dev/null 2>&1; then
-  setsid nohup "$HOME/vthumb/.venv/bin/python" -m app.worker >> "$HOME/vthumb/worker.log" 2>&1 < /dev/null &
-else
-  nohup "$HOME/vthumb/.venv/bin/python" -m app.worker >> "$HOME/vthumb/worker.log" 2>&1 < /dev/null &
-fi
-disown || true
-sleep 2
-echo ""
-echo "安装结束。回到提示符是正常的。"
-echo "按回车只是换一行，不会关掉节点。"
-echo "不要划掉 Termux。"
-if [ -f "$HOME/vthumb/vthumb-node" ]; then
+chmod 755 "$HOME/vthumb/vthumb-node"
+if [ -n "${{PREFIX:-}}" ] && [ -d "$PREFIX/bin" ]; then
   cp "$HOME/vthumb/vthumb-node" "$PREFIX/bin/vthumb-node"
   chmod 755 "$PREFIX/bin/vthumb-node"
 fi
+"$HOME/vthumb/vthumb-node" start
+echo "安装结束。进程掉了会自己拉起来。"
+echo "不要划掉 Termux。"
 echo "以后可以直接用："
 echo "  vthumb-node start    启动"
 echo "  vthumb-node stop     停止"
@@ -499,12 +496,20 @@ async def serve_fleet(fleet: Fleet, host: str, port: int) -> asyncio.AbstractSer
                 return
             if path == "/fleet/v1/poll":
                 data = json.loads(body.decode() or "{}")
-                job = await fleet.take_job(str(data.get("name") or "worker"), int(data.get("slots") or 1))
+                job = await fleet.take_job(
+                    str(data.get("name") or "worker"),
+                    int(data.get("slots") or 1),
+                    str(data.get("device") or ""),
+                )
                 await _send(writer, 200, json.dumps({"job": job, "rev": bundle_rev()}).encode())
                 return
             if path == "/fleet/v1/beat":
                 data = json.loads(body.decode() or "{}")
-                await fleet.beat(str(data.get("name") or "worker"), int(data.get("slots") or 1))
+                await fleet.beat(
+                    str(data.get("name") or "worker"),
+                    int(data.get("slots") or 1),
+                    str(data.get("device") or ""),
+                )
                 await _send(writer, 200, b"ok")
                 return
             if path == "/fleet/v1/progress":

@@ -142,8 +142,8 @@ _STRINGS: dict[str, dict[str, str]] = {
     },
     "ad.credited": {"zh": "看广告到账，获得 {reward} 次。系统赠送：{total}", "en": "Ad reward arrived, +{reward}. System gift: {total}"},
     "status.body": {
-        "zh": "运行状态：正常\n缩略图：{preset} / {width}px\n发送方式：{delivery}\n分块缓存：{cache}MB 内存 + 临时磁盘去重\n小文件阈值：{small}MB\n大视频预算：初始 {initial}，按需至 {hard}，最高 {cap}MB\n任务队列：处理中 {running}，排队 {waiting}（并发 {concurrency}）",
-        "en": "Status: ok\nSheet: {preset} / {width}px\nDelivery: {delivery}\nChunk cache: {cache}MB memory + temp disk dedupe\nSmall-file threshold: {small}MB\nLarge-video budget: {initial} at first, up to {hard}, cap {cap}MB\nQueue: running {running}, waiting {waiting} (concurrency {concurrency})",
+        "zh": "运行正常\n\n缩略图\n{preset}\n宽度 {width}px\n\n发送\n{delivery}\n\n队列\n正在做 {running} 条\n还在等 {waiting} 条\n同时最多 {concurrency} 条\n\n读取\n缓存 {cache} MB\n{small} MB 以内按需读取\n大视频先读 {initial}，需要时到 {hard}\n最多 {cap} MB",
+        "en": "Running\n\nSheet\n{preset}\nWidth {width}px\n\nDelivery\n{delivery}\n\nQueue\nWorking {running}\nWaiting {waiting}\nUp to {concurrency} at once\n\nReading\nCache {cache} MB\nUp to {small} MB is read as needed\nLarge videos start at {initial}, rise to {hard}\nCap {cap} MB",
     },
     "setting.title": {"zh": "缩略图设置", "en": "Thumbnail settings"},
     "setting.layout": {"zh": "缩略图布局：{preset}", "en": "Sheet layout: {preset}"},
@@ -165,8 +165,8 @@ _STRINGS: dict[str, dict[str, str]] = {
     "wm.done": {"zh": "水印已保存。\n中文：{zh}\n英文：{en}", "en": "Watermark saved.\nChinese: {zh}\nEnglish: {en}"},
     "wm.admin": {"zh": "水印文案：{zh} / {en}", "en": "Watermark text: {zh} / {en}"},
     "setting.hint": {
-        "zh": "点一个分类展开，再选具体项。\n展开和收起都改这一条消息，不会另发一条。\n点返回回到分类。",
-        "en": "Tap a category, then pick an option.\nOpening and closing edit this message. Nothing new is sent.\nBack returns to the categories.",
+        "zh": "点下面的分类即可修改。改的是这一条消息。",
+        "en": "Tap a category below. This same message is updated.",
     },
     "setnav.layout": {"zh": "🎞 缩略图布局", "en": "🎞 Sheet layout"},
     "setnav.delivery": {"zh": "📤 发送格式", "en": "📤 Send format"},

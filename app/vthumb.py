@@ -593,14 +593,12 @@ def create_contact_sheet(
 
 
 def watermark_slot(theme: Theme) -> str:
-    """Where a watermark may sit. Pure image has no info band, so no mark."""
+    """Where a watermark may sit. Pure image has no header band, so no mark."""
     if not theme.draw_header:
         return "none"
     if theme.footer_mode == "minimal":
         return "footer_left"
-    if theme.header_mode == "rich":
-        return "header_right"
-    return "none"
+    return "header_right"
 
 
 def _text_size(draw: ImageDraw.ImageDraw, text: str, font) -> tuple[int, int, int]:
@@ -655,7 +653,6 @@ def compose_contact_sheet(
     header_font_size = max(18, round(sheet_width / 52))
     stamp_font_size = max(12, round(sheet_width / 72))
     line_height = math.ceil(header_font_size * 1.35)
-    max_header_chars = max(20, math.floor(sheet_width / (header_font_size * 1.1)))
     tile_w = math.floor((sheet_width - margin * 2 - gap * (cols - 1)) / cols)
     aspect_ratio = meta.width / meta.height if meta.width > 0 and meta.height > 0 else 16 / 9
     tile_h = round(tile_w / aspect_ratio)
@@ -665,13 +662,14 @@ def compose_contact_sheet(
     stamp_font = load_font(stamp_font_size, bold=True)
     watermark = " ".join((watermark or "").split())
     slot = watermark_slot(theme) if watermark else "none"
-    wm_font = None
-    if slot == "header_right":
-        wm_font = load_font(max(14, round(header_font_size * 0.72)), bold=True)
+    wm_w = 0
+    if slot == "header_right" and header_font is not None:
         probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
-        reserved = _text_size(probe, watermark, wm_font)[0] + 36
-        usable = max(80, sheet_width - 12 - reserved)
-        max_header_chars = max(12, math.floor(usable / (header_font_size * 1.1)))
+        wm_w = _text_size(probe, watermark, header_font)[0]
+    # The mark sits on its own row above the frames, so the filename
+    # can use the full width and a long name never runs into it.
+    first_width = max(80, sheet_width - 32)
+    rest_width = first_width
 
     # Compute header block height based on theme layout:
     #   - draw_header=False -> 0 (no top block, frames sit flush)
@@ -688,9 +686,8 @@ def compose_contact_sheet(
         # wraps to N lines, the band grows to host all N lines plus padding.
         assert header_font is not None  # draw_header=True implies header_font is set
         raw_filename = Path(source.filename).name if source.filename else ""
-        side_pad = 16
-        minimal_filename_lines = _wrap_filename_to_width(
-            raw_filename, header_font, max(1, sheet_width - side_pad * 2)
+        minimal_filename_lines = _split_labeled_filename(
+            "", raw_filename, header_font, first_width, rest_width,
         )
         # Use header_font_size line height (consistent with the rendering below).
         # Header band minimum: theme.header_band_height (one line).
@@ -703,7 +700,9 @@ def compose_contact_sheet(
         )
         lines = []  # rich-mode lines aren't drawn in minimal mode
     else:
-        lines = build_header_lines(source, meta, max_header_chars, lang=lang)
+        lines = build_header_lines(
+            source, meta, first_width, rest_width, lang=lang, font=header_font,
+        )
         header_height = int(line_height * len(lines) + 18)
 
     # Footer band height (used by the metadata band at the bottom):
@@ -772,6 +771,17 @@ def compose_contact_sheet(
                 0 if theme.text_stroke is None else theme.text_stroke,
                 stroke_fill=tuple2str(theme.stroke_fill),
             )
+        if wm_w:
+            assert header_font is not None
+            draw_outlined_text(
+                draw,
+                (sheet_width - 16 - wm_w, first_y),
+                watermark,
+                header_font,
+                tuple2str(theme.text_fill),
+                0 if theme.text_stroke is None else theme.text_stroke,
+                stroke_fill=tuple2str(theme.stroke_fill),
+            )
     elif theme.draw_header:
         # Rich header (legacy): multi-line metadata block on white sheet area.
         stroke_width = 0 if theme.text_stroke is None else theme.text_stroke
@@ -786,19 +796,17 @@ def compose_contact_sheet(
                 stroke_width,
                 stroke_fill=tuple2str(theme.stroke_fill),
             )
-        if slot == "header_right" and wm_font is not None:
-            mark = _fit_text(draw, watermark, wm_font, max(8, sheet_width // 3))
-            if mark:
-                tw, _th, top = _text_size(draw, mark, wm_font)
-                draw_outlined_text(
-                    draw,
-                    (sheet_width - 16 - tw, 8 - top),
-                    mark,
-                    wm_font,
-                    tuple2str(theme.text_fill),
-                    stroke_width,
-                    stroke_fill=tuple2str(theme.stroke_fill),
-                )
+        if slot == "header_right" and wm_w and lines:
+            assert header_font is not None
+            draw_outlined_text(
+                draw,
+                (sheet_width - 16 - wm_w, 8 + (len(lines) - 1) * line_height),
+                watermark,
+                header_font,
+                tuple2str(theme.text_fill),
+                stroke_width,
+                stroke_fill=tuple2str(theme.stroke_fill),
+            )
 
     # Offset for the grid: top band + top_padding.
     frame_grid_y = header_height + top_padding
@@ -1058,29 +1066,72 @@ def _wrap_filename_to_width(
 
 
 
-def build_header_lines(source: SourceInfo, meta: MediaInfo, max_chars: int, lang: str = DEFAULT_LANG) -> list[str]:
-    # Build the multi-line header for rich-mode themes (potplayer /
-    # black_bg / white_bg). Uses _wrap_filename_to_width for the
-    # filename split so we get pixel-accurate, balanced wrap with
-    # extension preservation -- not the brittle char-counting split
-    # that produced the .m / p4 orphan.
-    # The filename itself is not translated. Only the fixed labels are.
+def _text_width(font, text: str) -> float:
+    try:
+        return float(font.getlength(text))
+    except AttributeError:
+        return float(len(text) * 16)
+
+
+def _split_labeled_filename(
+    prefix: str,
+    name: str,
+    font,
+    first_width: int,
+    rest_width: int,
+) -> list[str]:
+    """First line is `prefix + name`, and it must fit beside the watermark.
+
+    The rest of a long name wraps underneath at the full header width.
+    A cut that would leave only `.mp4` on the next line moves back so the
+    extension stays with a few characters of the name.
+    """
+    if not name:
+        return [prefix.rstrip()]
+    if _text_width(font, prefix + name) <= first_width:
+        return [prefix + name]
+    lo, hi, cut = 0, len(name), 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if _text_width(font, prefix + name[:mid]) <= first_width:
+            cut = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if 0 < cut < len(name):
+        lower = name.lower()
+        for ext in _VIDEO_EXTS:
+            idx = lower.rfind(ext)
+            if idx != -1 and idx < cut < idx + len(ext):
+                cut = idx
+                break
+        if _orphans_video_ext(name, cut):
+            cut = max(0, cut - 6)
+    head = name[:cut].rstrip()
+    tail = name[cut:].lstrip()
+    first = prefix + head if head else prefix.rstrip()
+    lines = [first]
+    if tail:
+        lines.extend(_wrap_filename_to_width(tail, font, max(1, rest_width)))
+    return lines
+
+
+def build_header_lines(
+    source: SourceInfo,
+    meta: MediaInfo,
+    first_width: int,
+    rest_width: int,
+    lang: str = DEFAULT_LANG,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None,
+) -> list[str]:
+    # Rich header (potplayer / black_bg / white_bg). The watermark sits on
+    # the first line's right side, so that line — label included — must
+    # stay inside first_width. Later filename lines use the full rest_width.
     prefix = t(lang, "sheet.filename") + ": "
     name = source.filename or ""
-    sheet_width = 1920
-    header_font_size = max(18, round(sheet_width / 52))
-    char_w = header_font_size * 1.1
-    available_chars = max(20, max_chars)
-    max_pixel_width = int(available_chars * char_w)
-    font = load_font(header_font_size, bold=True)
-    # Wrap using the same algorithm as minimal mode.
-    wrapped = _wrap_filename_to_width(name, font, max_pixel_width)
-    if not wrapped:
-        file_lines = [prefix + name]
-    else:
-        file_lines = [prefix + wrapped[0]]
-        for cont in wrapped[1:]:
-            file_lines.append(cont)
+    if font is None:
+        font = load_font(max(18, round(1920 / 52)), bold=True)
+    file_lines = _split_labeled_filename(prefix, name, font, first_width, rest_width)
 
     return file_lines + [
         f"{t(lang, 'sheet.size')}: {format_size(source.size)}",

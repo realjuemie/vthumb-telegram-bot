@@ -51,7 +51,12 @@ def _apply_update(root: Path, blob: bytes, rev: str) -> None:
     script = root / "vthumb-node"
     if script.is_file():
         prefix = os.environ.get("PREFIX", "").strip()
-        dest = Path(prefix) / "bin" / "vthumb-node" if prefix else Path("/usr/local/bin/vthumb-node")
+        if prefix:
+            dest = Path(prefix) / "bin" / "vthumb-node"
+        elif os.geteuid() != 0:
+            dest = Path.home() / ".local" / "bin" / "vthumb-node"
+        else:
+            dest = Path("/usr/local/bin/vthumb-node")
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(script, dest)
@@ -124,12 +129,38 @@ async def _render(client: TelegramClient, media: MTProtoRangeServer, settings: S
             media.unregister(key)
 
 
+def device_name() -> str:
+    """Name recorded at install, or this machine's hostname / phone model."""
+    saved = os.environ.get("FLEET_DEVICE", "").strip()
+    if saved:
+        return _clean_device(saved)
+    if os.environ.get("TERMUX_VERSION", "").strip():
+        try:
+            model = subprocess.check_output(
+                ["getprop", "ro.product.model"],
+                text=True,
+                timeout=3,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if model:
+                return _clean_device(model)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return _clean_device(os.uname().nodename)
+
+
+def _clean_device(value: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in "._- " else " " for ch in value)
+    return " ".join(cleaned.split())[:40]
+
+
 async def main() -> None:
     settings = Settings.from_env()
     token = os.environ["FLEET_TOKEN"].strip()
     base = os.environ.get("FLEET_URL", "http://127.0.0.1:8792").rstrip("/")
     name = os.environ.get("FLEET_NAME", "副服务器")
     slots = int(os.environ.get("FLEET_SLOTS", "1"))
+    device = device_name()
     session_path = Path(settings.access_file).with_name("fleet-worker")
     session = SQLiteSession(str(session_path))
     if not session.auth_key and os.getenv("USE_IPV6", "").strip().lower() in {"1", "true", "yes"}:
@@ -160,7 +191,7 @@ async def main() -> None:
                 await asyncio.to_thread(
                     post,
                     "/fleet/v1/beat",
-                    json.dumps({"name": name, "slots": slots}).encode(),
+                    json.dumps({"name": name, "slots": slots, "device": device}).encode(),
                 )
             except Exception:
                 pass
@@ -203,7 +234,7 @@ async def main() -> None:
             raw = await asyncio.to_thread(
                 post,
                 "/fleet/v1/poll",
-                json.dumps({"name": name, "slots": slots}).encode(),
+                json.dumps({"name": name, "slots": slots, "device": device}).encode(),
             )
             payload = json.loads(raw.decode() or "{}")
             job = payload.get("job")

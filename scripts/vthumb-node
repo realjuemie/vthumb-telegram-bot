@@ -78,6 +78,42 @@ worker_pids() {
   '
 }
 
+keeper_pids() {
+  ps -A -o pid=,args= 2>/dev/null | awk '
+    index($0, "vthumb-node") && index($0, "_keep") && !index($0, "awk") { print $1 }
+  '
+}
+
+keep_loop() {
+  base=$(base_dir)
+  if [ -z "$base" ]; then
+    exit 1
+  fi
+  cd "$base"
+  while true; do
+    if command -v termux-wake-lock >/dev/null 2>&1; then
+      termux-wake-lock >/dev/null 2>&1 || true
+    fi
+    ensure_tunnel || true
+    set -a
+    # shellcheck disable=SC1091
+    . "$base/.env"
+    set +a
+    "$base/.venv/bin/python" -m app.worker >> "$base/worker.log" 2>&1 &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+      sleep 20
+      ensure_tunnel || true
+      if command -v termux-wake-lock >/dev/null 2>&1; then
+        termux-wake-lock >/dev/null 2>&1 || true
+      fi
+    done
+    wait "$pid" 2>/dev/null || true
+    echo "$(date '+%F %T') worker exited, restarting" >> "$base/keep.log"
+    sleep 5
+  done
+}
+
 ensure_tunnel() {
   base=$(base_dir)
   # shellcheck disable=SC1091
@@ -119,31 +155,37 @@ start_worker() {
     return
   fi
   ensure_tunnel
-  if [ -n "$(worker_pids)" ]; then
-    echo "已经在运行"
+  if [ -n "$(keeper_pids)" ]; then
+    echo "保活已在运行。进程掉了会自己拉起来。"
     hint_cmds
     return
+  fi
+  pids=$(worker_pids || true)
+  if [ -n "$pids" ]; then
+    # shellcheck disable=SC2086
+    kill $pids || true
+    sleep 1
   fi
   if command -v termux-wake-lock >/dev/null 2>&1; then
     termux-wake-lock || true
   fi
-  set -a
-  # shellcheck disable=SC1091
-  . "$base/.env"
-  set +a
-  cd "$base"
-  if command -v setsid >/dev/null 2>&1; then
-    setsid nohup "$base/.venv/bin/python" -m app.worker >> "$base/worker.log" 2>&1 < /dev/null &
-  else
-    nohup "$base/.venv/bin/python" -m app.worker >> "$base/worker.log" 2>&1 < /dev/null &
+  script="$base/vthumb-node"
+  if [ ! -f "$script" ]; then
+    script=$0
   fi
-  sleep 2
+  chmod 755 "$script" 2>/dev/null || true
+  if command -v setsid >/dev/null 2>&1; then
+    setsid nohup "$script" _keep >> "$base/keep.log" 2>&1 < /dev/null &
+  else
+    nohup "$script" _keep >> "$base/keep.log" 2>&1 < /dev/null &
+  fi
+  sleep 3
   if [ -z "$(worker_pids)" ]; then
     echo "副节点没能留在后台，最后几行日志："
     tail -n 15 "$base/worker.log" 2>/dev/null || true
     exit 1
   fi
-  echo "副节点已启动。不要划掉 Termux。"
+  echo "副节点已启动，并会自动保活。不要划掉 Termux。"
   hint_cmds
 }
 
@@ -157,6 +199,11 @@ stop_worker() {
     systemctl stop vthumb-worker || true
     echo "副节点已停止"
     return
+  fi
+  pids=$(keeper_pids || true)
+  if [ -n "$pids" ]; then
+    # shellcheck disable=SC2086
+    kill $pids || true
   fi
   pids=$(worker_pids || true)
   if [ -n "$pids" ]; then
@@ -182,7 +229,9 @@ show_status() {
     systemctl is-active vthumb-worker || true
     return
   fi
-  if [ -n "$(worker_pids)" ]; then
+  if [ -n "$(keeper_pids)" ]; then
+    echo "保活运行中"
+  elif [ -n "$(worker_pids)" ]; then
     echo "运行中"
   else
     echo "已停止"
@@ -238,7 +287,10 @@ update_code() {
   if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/bin" ] && [ -f "$base/vthumb-node" ]; then
     cp "$base/vthumb-node" "$PREFIX/bin/vthumb-node"
     chmod 755 "$PREFIX/bin/vthumb-node"
-  elif [ -f "$base/vthumb-node" ]; then
+  elif [ -f "$base/vthumb-node" ] && [ -d "$HOME/.local/bin" ]; then
+    cp "$base/vthumb-node" "$HOME/.local/bin/vthumb-node"
+    chmod 755 "$HOME/.local/bin/vthumb-node"
+  elif [ -f "$base/vthumb-node" ] && [ -w /usr/local/bin ]; then
     cp "$base/vthumb-node" /usr/local/bin/vthumb-node
     chmod 755 /usr/local/bin/vthumb-node
   fi
@@ -265,5 +317,6 @@ case $cmd in
   status) show_status ;;
   threads) set_threads "${2:-}" ;;
   update) update_code ;;
+  _keep) keep_loop ;;
   *) usage; exit 1 ;;
 esac

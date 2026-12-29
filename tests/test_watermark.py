@@ -69,29 +69,57 @@ def _sheet(theme: str, mark: str, path: Path) -> Image.Image:
     return Image.open(out).convert("RGB")
 
 
+def _mark_sits_above_the_frames(marked: Image.Image, plain: Image.Image) -> bool:
+    """True when the only right-side difference is below the filename line."""
+    w, h = marked.size
+    for y in range(4, 36):
+        for x in range(w - 180, w - 8):
+            if marked.getpixel((x, y)) != plain.getpixel((x, y)):
+                return False
+    for y in range(36, h // 2):
+        for x in range(w - 180, w - 8):
+            if marked.getpixel((x, y)) != plain.getpixel((x, y)):
+                return True
+    return False
+
+
 class DrawTests(unittest.TestCase):
-    def test_rich_mark_is_top_right_and_pure_has_none(self):
+    def test_rich_mark_is_in_the_header_not_on_the_frames(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             marked = _sheet("potplayer", "MARK", root)
             plain = _sheet("potplayer", "", root)
             w, h = marked.size
-            corner = [(x, 12) for x in range(w - 80, w - 8)]
-            self.assertTrue(any(marked.getpixel(px) != plain.getpixel(px) for px in corner))
+            self.assertTrue(_mark_sits_above_the_frames(marked, plain))
+            self.assertEqual(marked.getpixel((w // 2, h // 2)), plain.getpixel((w // 2, h // 2)))
             pure = _sheet("pure_image", "MARK", root)
             pure_plain = _sheet("pure_image", "", root)
             self.assertEqual(list(pure.getdata()), list(pure_plain.getdata()))
 
-    def test_minimal_mark_is_on_the_info_line(self):
+    def test_minimal_mark_is_bottom_left(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             marked = _sheet("minimal_black", "MARK", root)
             plain = _sheet("minimal_black", "", root)
             w, h = marked.size
-            left = [(24, y) for y in range(h - 40, h - 4)]
-            self.assertTrue(any(marked.getpixel(px) != plain.getpixel(px) for px in left))
-            top = [(20, 8)]
-            self.assertTrue(all(marked.getpixel(px) == plain.getpixel(px) for px in top))
+            self.assertFalse(_mark_sits_above_the_frames(marked, plain))
+            footer = [(24, y) for y in range(h - 40, h - 4)]
+            self.assertTrue(any(marked.getpixel(px) != plain.getpixel(px) for px in footer))
+            self.assertEqual(marked.getpixel((w // 2, min(h // 2, h - 50))), plain.getpixel((w // 2, min(h // 2, h - 50))))
+
+    def test_long_filename_wraps_before_the_watermark(self):
+        from app.vthumb import build_header_lines, load_font
+
+        font = load_font(37, bold=True)
+        name = "给我的继兄加油打气" * 12 + ".mp4"
+        source = SourceInfo(url="x", filename=name, size=1000)
+        meta = MediaInfo(duration=10, width=32, height=18, fps="30", video_codec="h264", audio_codec="aac")
+        first_width = 900
+        lines = build_header_lines(source, meta, first_width, 1800, lang="zh", font=font)
+        self.assertGreater(len(lines), 1)
+        self.assertLessEqual(font.getlength(lines[0]), first_width + 1)
+        self.assertFalse(lines[-5].strip().lower() in {".mp4", "mp4", "p4"})
+        self.assertTrue(any(".mp4" in line for line in lines[:5]))
 
 
 if __name__ == "__main__":
